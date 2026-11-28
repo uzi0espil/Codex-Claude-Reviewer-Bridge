@@ -140,11 +140,15 @@ Use an empty `baseInputs` list when the recipe needs only `HEAD`. Each listed
 name must identify a string input. Supplied values must be full commit object
 IDs available locally, including commits on divergent branches. The stage
 contains detached `HEAD` and history reachable from it and the requested bases.
-The index starts at `HEAD` and the files include worktree edits, deletions, and
-untracked files. The stage omits source Git metadata such as branch names,
+The index starts at `HEAD`. The copy keeps current tracked files and untracked
+files that pass Git's standard ignore rules, using their repository-relative
+paths. Deleted files stay absent. Git ignore rules apply only to untracked
+files, and committed contents remain available in the transferred history.
+The stage omits source Git metadata such as branch names,
 remotes, hooks, and the host's distinction between staged and unstaged edits.
 This mode requires Git and tar on the host, a non-shallow checkout, and Git,
-tar, and a POSIX shell in the service. Missing history is a setup failure.
+tar, and a POSIX shell in the service. On Windows the bridge prefers Git for
+Windows' bundled tar for Unicode filenames. Missing history is a setup failure.
 
 Every new `compose_exec` proposal also declares worktree provenance. Use a bind
 claim when the command reads repository content:

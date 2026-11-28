@@ -322,6 +322,7 @@ export interface CommandSpec {
   cwd: string;
   env?: NodeJS.ProcessEnv;
   stdinPath?: string;
+  stdoutPath?: string;
   timeoutMs: number;
   label: string;
 }
@@ -349,6 +350,8 @@ export interface ReviewToolExecutionResult {
   artifactRoot?: string;
   prepare?: CommandResult;
   gitHistory?: { steps: CommandResult[]; error?: string };
+  listSource?: CommandResult;
+  sourceError?: string;
   archiveSource?: CommandResult;
   copySource?: CommandResult;
   execution?: CommandResult;
@@ -863,18 +866,22 @@ export function recipeCommand(
 
 export async function runCommand(spec: CommandSpec): Promise<CommandResult> {
   const started = performance.now();
-  const stdin = spec.stdinPath === undefined ? "ignore" : fs.openSync(spec.stdinPath, "r");
+  let inputFd: number | undefined;
+  let outputFd: number | undefined;
   let child;
   try {
+    if (spec.stdinPath !== undefined) inputFd = fs.openSync(spec.stdinPath, "r");
+    if (spec.stdoutPath !== undefined) outputFd = fs.openSync(spec.stdoutPath, "wx");
     child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env ?? process.env,
       shell: false,
       windowsHide: true,
-      stdio: [stdin, "pipe", "pipe"]
+      stdio: [inputFd ?? "ignore", outputFd ?? "pipe", "pipe"]
     });
   } finally {
-    if (typeof stdin === "number") fs.closeSync(stdin);
+    if (inputFd !== undefined) fs.closeSync(inputFd);
+    if (outputFd !== undefined) fs.closeSync(outputFd);
   }
   let stdout = "";
   let stderr = "";
@@ -891,7 +898,7 @@ export async function runCommand(spec: CommandSpec): Promise<CommandResult> {
     const accepted = chunk.subarray(0, available);
     return { text: current + accepted.toString("utf8"), bytes: currentBytes + accepted.length };
   };
-  child.stdout!.on("data", (chunk: Buffer) => {
+  child.stdout?.on("data", (chunk: Buffer) => {
     const next = append(stdout, stdoutBytes, chunk);
     stdout = next.text;
     stdoutBytes = next.bytes;
@@ -1049,6 +1056,79 @@ function collectArtifactFiles(artifactRoot: string): NonNullable<ReviewToolExecu
   return collected;
 }
 
+function stagedSourceFileList(root: string, scratch: string, listed: Buffer): Buffer {
+  const absolutePrefix = Buffer.from(`${root}${root.endsWith(path.sep) ? "" : path.sep}`);
+  const scratchKey = Buffer.from(path.relative(fs.realpathSync(root), fs.realpathSync(scratch)).split(path.sep).join("/")).toString("latin1");
+  const entries: Buffer[] = [];
+  const archivePrefix = Buffer.from("./");
+  const terminator = Buffer.from([0]);
+  const seen = new Set<string>();
+  const directories = new Map<string, boolean>();
+  const stat = (relative: Buffer) => {
+    try {
+      return fs.lstatSync(Buffer.concat([absolutePrefix, relative]));
+    } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return undefined;
+      throw error;
+    }
+  };
+
+  // Keep Git's raw path bytes. The command result's text and output cap are
+  // unsuitable for NUL-delimited lists or filenames outside UTF-8 on Unix.
+  for (let offset = 0; offset < listed.length;) {
+    const end = listed.indexOf(0, offset);
+    if (end < 0) throw new Error("Git returned an incomplete staged source file list.");
+    const entry = listed.subarray(offset, end);
+    offset = end + 1;
+    const key = entry.toString("latin1");
+    const parts = key.split("/");
+    if (key === scratchKey || key.startsWith(`${scratchKey}/`)) continue;
+    if (parts.some((part) => !part || part === "." || part === ".." || /^\.git$/i.test(part)
+      || (process.platform === "win32" && /[\\:]/.test(part)))) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    // A tracked parent can have been replaced by a symlink in the live tree.
+    // Check each parent before passing a path to tar.
+    let safeParents = true;
+    for (let slash = key.indexOf("/"); slash >= 0; slash = key.indexOf("/", slash + 1)) {
+      const parent = key.slice(0, slash);
+      let directory = directories.get(parent);
+      if (directory === undefined) {
+        directory = stat(entry.subarray(0, slash))?.isDirectory() ?? false;
+        directories.set(parent, directory);
+      }
+      if (!directory) {
+        safeParents = false;
+        break;
+      }
+    }
+    if (!safeParents) continue;
+    const current = stat(entry);
+    if (current?.isFile() || current?.isSymbolicLink()) entries.push(archivePrefix, entry, terminator);
+  }
+  return Buffer.concat(entries);
+}
+
+function stagedGitEnvironment(): NodeJS.ProcessEnv {
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  return { ...inherited, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" };
+}
+
+async function stagedSourceTar(cwd: string, env: NodeJS.ProcessEnv): Promise<{ command: string; options: string[] }> {
+  if (process.platform === "win32") {
+    // Windows' inbox bsdtar reads -T filenames using the active code page.
+    // Git for Windows bundles GNU tar, which accepts Git's UTF-8 list directly.
+    const result = await runCommand({ command: "git", args: ["--exec-path"], cwd, env, timeoutMs: 30_000, label: "staged_tar" });
+    const gitExecPath = result.stdout.trim();
+    if (commandSucceeded(result) && path.isAbsolute(gitExecPath)) {
+      const bundledTar = path.resolve(gitExecPath, "../../..", "usr/bin/tar.exe");
+      if (fs.existsSync(bundledTar)) return { command: bundledTar, options: ["--force-local"] };
+    }
+  }
+  return { command: "tar", options: [] };
+}
+
 async function stageGitHistory(
   projectRoot: string,
   stagingRoot: string,
@@ -1059,7 +1139,7 @@ async function stageGitHistory(
   toolId: string
 ): Promise<NonNullable<ReviewToolExecutionResult["gitHistory"]>> {
   const steps: CommandResult[] = [];
-  const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  const gitEnvironment = stagedGitEnvironment();
   const run = async (spec: CommandSpec) => {
     const result = await runCommand(spec);
     steps.push(result);
@@ -1068,7 +1148,7 @@ async function stageGitHistory(
   };
   const hostGit = (label: string, args: string[], stdinPath?: string) => run({
     command: "git", args: ["-c", "protocol.allow=never", ...args], cwd: projectRoot,
-    env: { ...gitEnvironment, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" },
+    env: gitEnvironment,
     timeoutMs: label === "pack" ? 300_000 : 30_000, label: `${toolId}:git_${label}`, stdinPath
   });
   // Only PATH from the service is needed. Repository overrides or Git config
@@ -1173,6 +1253,8 @@ export async function executeReviewTool(
     fs.mkdirSync(artifactRoot, { recursive: true });
     let prepare!: CommandResult;
     let gitHistory: ReviewToolExecutionResult["gitHistory"];
+    let listSource: CommandResult | undefined;
+    let sourceError: string | undefined;
     let archiveSource: CommandResult | undefined;
     let copySource: CommandResult | undefined;
     let execution: CommandResult | undefined;
@@ -1186,15 +1268,26 @@ export async function executeReviewTool(
           gitHistory = await stageGitHistory(projectRoot, stagingRoot, scratch, bases, internalSpec, stageRunner.service, recipe.id);
           if (!gitHistory.error) {
             const archive = path.join(scratch, "source.tar");
-            const scratchRelative = path.relative(fs.realpathSync(hostSource), fs.realpathSync(scratch));
-            const excludes = ["--exclude=.[gG][iI][tT]"];
-            if (scratchRelative !== ".." && !scratchRelative.startsWith(`..${path.sep}`) && !path.isAbsolute(scratchRelative)) {
-              excludes.push(`--exclude=./${scratchRelative.replaceAll("\\", "/")}`);
+            try {
+              const listing = path.join(scratch, "git-files");
+              const fileList = path.join(scratch, "source-files");
+              const gitEnvironment = stagedGitEnvironment();
+              listSource = await runCommand({
+                command: "git", args: ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd: hostSource,
+                env: gitEnvironment, stdoutPath: listing, timeoutMs: 120_000, label: `${recipe.id}:list_source`
+              });
+              if (commandSucceeded(listSource)) {
+                fs.writeFileSync(fileList, stagedSourceFileList(hostSource, scratch, fs.readFileSync(listing)));
+                const tar = await stagedSourceTar(hostSource, gitEnvironment);
+                archiveSource = await runCommand({
+                  command: tar.command, args: ["-cf", archive, ...tar.options, "--null", "--no-recursion", "-T", fileList], cwd: hostSource,
+                  env: { ...process.env, TAR_OPTIONS: undefined, COPYFILE_DISABLE: "1" },
+                  timeoutMs: 300_000, label: `${recipe.id}:archive_source`
+                });
+              }
+            } catch (error) {
+              sourceError = error instanceof Error ? error.message : String(error);
             }
-            archiveSource = await runCommand({
-              command: "tar", args: ["-cf", archive, ...excludes, "."], cwd: hostSource,
-              timeoutMs: 300_000, label: `${recipe.id}:archive_source`
-            });
             if (commandSucceeded(archiveSource)) {
               copySource = await runCommand({
                 ...internalSpec(["exec", "-T", "-w", stagingRoot, stageRunner.service, "tar", "-xof", "-"], 300_000, `${recipe.id}:copy_source`),
@@ -1240,6 +1333,8 @@ export async function executeReviewTool(
       artifactRoot,
       prepare,
       gitHistory,
+      listSource,
+      sourceError,
       archiveSource,
       copySource,
       execution,

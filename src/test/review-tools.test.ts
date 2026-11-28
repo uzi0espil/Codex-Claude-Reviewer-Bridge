@@ -138,7 +138,7 @@ test("staged Git history requires the repository root and explicit commit inputs
   }
 });
 
-test("stages Git history in Compose without discarding working files", {
+test("stages Git history in Compose with working files and without ignored files", {
   skip: process.env.REVIEW_TOOLS_TEST_COMPOSE !== "1",
   timeout: 180_000
 }, async () => {
@@ -181,6 +181,13 @@ services:
 test -d .git
 test ! -e .git/host-only
 test ! -e nested/.git
+test ! -e .env
+test ! -e info-only.txt
+test ! -e global-only.txt
+test ! -e node_modules
+test ! -e replaced/private.ignored
+test "$(cat tracked.ignored)" = tracked
+test "$(cat './-new résumé中.txt')" = untracked
 test "$(cat edited.txt)" = dirty
 test ! -e deleted.txt
 test "$(cat new.txt)" = untracked
@@ -191,7 +198,11 @@ git merge-base HEAD "$1" >> report.txt
 `);
     fs.writeFileSync(path.join(main, "edited.txt"), "original\n");
     fs.writeFileSync(path.join(main, "deleted.txt"), "delete me\n");
+    fs.writeFileSync(path.join(main, "replaced"), "a tracked file replaced by a directory\n");
+    fs.writeFileSync(path.join(main, ".gitignore"), ".env\nnode_modules/\n*.ignored\n");
+    fs.writeFileSync(path.join(main, "tracked.ignored"), "tracked\n");
     git(main, "add", ".");
+    git(main, "add", "-f", "tracked.ignored");
     git(main, "commit", "-m", "Common ancestor");
     const ancestor = git(main, "rev-parse", "HEAD");
     git(main, "worktree", "add", "-b", "feature", linked);
@@ -203,23 +214,12 @@ git merge-base HEAD "$1" >> report.txt
     git(linked, "add", "feature.txt");
     git(linked, "commit", "-m", "Advance feature");
     fs.writeFileSync(path.join(main, ".git", "host-only"), "must never reach the stage\n");
+    fs.appendFileSync(path.join(main, ".git", "info", "exclude"), "\ninfo-only.txt\n");
+    const globalExcludes = path.join(root, "global-excludes");
+    fs.writeFileSync(globalExcludes, "global-only.txt\n");
+    git(main, "config", "core.excludesFile", globalExcludes);
     compose("up", "-d", "--wait");
 
-    for (const checkout of [linked, main]) {
-      fs.mkdirSync(path.join(checkout, "nested"));
-      fs.writeFileSync(path.join(checkout, "nested", ".git"), "gitdir: inaccessible\n");
-      fs.writeFileSync(path.join(checkout, "edited.txt"), "dirty\n");
-      fs.writeFileSync(path.join(checkout, "new.txt"), "untracked\n");
-      fs.unlinkSync(path.join(checkout, "deleted.txt"));
-      const head = git(checkout, "rev-parse", "HEAD");
-      const result = await executeReviewTool(runner, recipe, { base }, checkout);
-      results.push(result);
-      assert.equal(result.success, true, JSON.stringify(result));
-      assert.equal(result.collectedFiles?.[0]?.text, ["deleted.txt", "edited.txt", "new.txt", head, base, checkout === linked ? ancestor : base, ""].join("\n"));
-      assert.equal(git(checkout, "rev-parse", "HEAD"), head);
-    }
-
-    fs.rmSync(path.join(linked, "nested", ".git"));
     const legacy = reviewToolRecipeSchema.parse({
       ...stagedGitRecipe,
       runner: { ...stagedGitRecipe.runner, gitHistory: undefined, command: "test", args: ["-f", ".git"], artifacts: [] },
@@ -229,6 +229,28 @@ git merge-base HEAD "$1" >> report.txt
     results.push(legacyResult);
     assert.equal(legacyResult.success, true, JSON.stringify(legacyResult));
     assert.equal(legacyResult.gitHistory, undefined);
+
+    for (const checkout of [linked, main]) {
+      fs.mkdirSync(path.join(checkout, "nested"));
+      fs.writeFileSync(path.join(checkout, "nested", ".git"), "gitdir: inaccessible\n");
+      fs.writeFileSync(path.join(checkout, "edited.txt"), "dirty\n");
+      fs.writeFileSync(path.join(checkout, "new.txt"), "untracked\n");
+      fs.unlinkSync(path.join(checkout, "deleted.txt"));
+      fs.unlinkSync(path.join(checkout, "replaced"));
+      fs.mkdirSync(path.join(checkout, "replaced"));
+      fs.mkdirSync(path.join(checkout, "node_modules"));
+      fs.writeFileSync(path.join(checkout, ".env"), "REVIEW_TOOLS_TEST_SENTINEL=ignored\n");
+      for (const ignored of ["info-only.txt", "global-only.txt", "replaced/private.ignored", "node_modules/cache.txt"]) {
+        fs.writeFileSync(path.join(checkout, ignored), "ignored sentinel\n");
+      }
+      fs.writeFileSync(path.join(checkout, "-new résumé中.txt"), "untracked\n");
+      const head = git(checkout, "rev-parse", "HEAD");
+      const result = await executeReviewTool(runner, recipe, { base }, checkout);
+      results.push(result);
+      assert.equal(result.success, true, JSON.stringify(result));
+      assert.equal(result.collectedFiles?.[0]?.text, ["deleted.txt", "edited.txt", "replaced", "new.txt", head, base, checkout === linked ? ancestor : base, ""].join("\n"));
+      assert.equal(git(checkout, "rev-parse", "HEAD"), head);
+    }
 
     const broken = reviewToolRecipeSchema.parse({
       ...stagedGitRecipe,
