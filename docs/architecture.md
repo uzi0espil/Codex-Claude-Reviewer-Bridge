@@ -347,7 +347,8 @@ artifacts into ignored reviewer runtime storage, and attempts cleanup. Manifest
 approval is standing authorization for those exact capabilities, not for an
 arbitrary shell or implementation changes.
 
-Staged recipes that opt into Git history copy the repository-root files and a
+Staged recipes that opt into Git history copy current tracked files and
+non-ignored untracked files at their repository-relative paths, alongside a
 self-contained object pack for `HEAD` and explicitly requested base commits.
 The staged repository uses a fresh index and detached `HEAD`. This lets linked
 worktrees supply history without sharing host Git metadata with the service.
