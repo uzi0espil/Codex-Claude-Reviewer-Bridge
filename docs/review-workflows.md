@@ -227,8 +227,10 @@ feedback. A delivery event records the bridge returning feedback through a hook.
 
 The watch reconnects after broker downtime and replays missed transitions.
 Each pair retains its last 256 events across restarts, with no prompt or review
-text in the feed. If the watch misses more events than the bridge retains, it
-exits with an error so callers can start again from a fresh snapshot.
+text in the feed. If the cursor falls outside that history, the watch reports
+the gap, fetches a fresh snapshot, and continues. With `--json`, the notice has
+type `history-gap` and includes the previous cursor as `previousCursor`.
+After recovery, `--until` still waits for a future matching transition.
 
 ### Live checkpoint report
 

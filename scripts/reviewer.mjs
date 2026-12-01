@@ -369,17 +369,26 @@ export async function watch(options, request = bridgeRequest, write = (line) => 
   const until = options.until;
   if (until && !watchStates.includes(until)) throw new Error(`Unknown watch state: ${until}. Use one of: ${watchStates.join(", ")}.`);
   let after;
+  let hasConnected = false;
   for (;;) {
     let result;
     try {
       result = await request("/watch", { feature, after }, AbortSignal.timeout(20_000));
     } catch (error) {
+      // The watch endpoint returns 409 when its retained history cannot satisfy the cursor.
+      if (after !== undefined && error.status === 409) {
+        write(options.json ? JSON.stringify({ type: "history-gap", feature, previousCursor: after })
+          : `${feature} history gap: cursor ${after} is outside the retained history. Fetching a fresh snapshot.`);
+        after = undefined;
+        continue;
+      }
       const reconnect = error instanceof TypeError || error.name === "TimeoutError"
         || error.code === "ENOENT" || error.status === 401;
-      if (after === undefined || !reconnect) throw error;
+      if (!hasConnected || !reconnect) throw error;
       await delay(500);
       continue;
     }
+    hasConnected = true;
     if (result.snapshot) {
       const { mode, activity, status, checkpointId, standbyReason, nextRetryAt, feedbackQueued } = result.snapshot;
       write(options.json ? JSON.stringify({ ...result.snapshot, type: "snapshot", cursor: result.cursor })
