@@ -242,24 +242,36 @@ test("reads the live session report from the broker with optional full content",
   });
 });
 
-test("watch resumes at its last cursor and exits on a future matching transition", async () => {
+test("watch reconnects, recovers from a stale cursor, and exits on a future matching transition", async () => {
   const cursors = [];
   const lines = [];
   const request = async (route, { feature, after }) => {
     assert.equal(route, "/watch");
     assert.equal(feature, "Feature One");
     cursors.push(after);
-    if (after === undefined) return { cursor: 5, snapshot: { feature, status: "waiting-user" } };
-    if (cursors.length === 2) throw new TypeError("fetch failed");
-    return { cursor: 8, events: [
-      { type: "broker-restarted", sequence: 6 },
-      { type: "paused", sequence: 7 },
-      { type: "cancelled", sequence: 8 }
-    ] };
+    switch (cursors.length) {
+      case 1: return { cursor: 5, snapshot: { feature, status: "idle" } };
+      case 2:
+      case 5: throw new TypeError("fetch failed");
+      case 3: return { cursor: 6, events: [{ type: "broker-restarted", sequence: 6 }] };
+      case 4: throw Object.assign(new Error("Watch cursor is outside the retained event history."), { status: 409 });
+      case 6: return { cursor: 310, snapshot: { feature, status: "waiting-user" } };
+      case 7: return { cursor: 312, events: [
+        { type: "paused", sequence: 311 },
+        { type: "cancelled", sequence: 312 }
+      ] };
+      default: assert.fail("Unexpected watch request after the matching transition");
+    }
   };
   await watch({ feature: "Feature One", json: true, until: "paused" }, request, (line) => lines.push(JSON.parse(line)));
-  assert.deepEqual(cursors, [undefined, 5, 5]);
-  assert.deepEqual(lines.map((line) => line.type), ["snapshot", "broker-restarted", "paused"]);
+  assert.deepEqual(cursors, [undefined, 5, 5, 6, undefined, undefined, 310]);
+  assert.deepEqual(lines, [
+    { type: "snapshot", feature: "Feature One", status: "idle", cursor: 5 },
+    { type: "broker-restarted", sequence: 6 },
+    { type: "history-gap", feature: "Feature One", previousCursor: 6 },
+    { type: "snapshot", feature: "Feature One", status: "waiting-user", cursor: 310 },
+    { type: "paused", sequence: 311 }
+  ]);
 });
 
 test("quotes Bash, PowerShell, and TOML literals without interpolation", () => {
