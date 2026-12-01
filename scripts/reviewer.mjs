@@ -65,7 +65,7 @@ export function validateCommandArguments(command, options, passthrough) {
     "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery"],
     "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
     "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree"],
-    ensure: [], pairs: [], stop: [], update: ["ref"], report: ["feature", "full"],
+    ensure: [], pairs: [], doctor: ["feature"], stop: [], update: ["ref"], report: ["feature", "full"],
     watch: ["feature", "json", "until"], "review-options": ["feature", "interim", "delivery"],
     lock: ["feature", "mode", "ttl", "lease-id", "wait", "json"]
   };
@@ -218,20 +218,29 @@ function platformExample(command) {
 async function endpointHealth(timeout = 2000) {
   try {
     const endpoint = readJson(endpointPath);
-    const response = await fetch(`${endpoint.url}/health`, { signal: AbortSignal.timeout(timeout) });
-    const result = await response.json();
-    return response.ok && result.ok ? endpoint : undefined;
+    return await brokerIsHealthy(endpoint, timeout) ? endpoint : undefined;
   } catch {
     return undefined;
   }
 }
 
+async function brokerIsHealthy(endpoint, timeout) {
+  const response = await fetch(`${endpoint.url}/health`, {
+    redirect: "error", signal: AbortSignal.timeout(timeout)
+  });
+  return response.ok && (await response.json())?.ok === true;
+}
+
 async function bridgeRequest(route, body = {}, signal) {
-  const endpoint = readJson(endpointPath);
+  return bridgeRequestAt(readJson(endpointPath), route, body, signal);
+}
+
+async function bridgeRequestAt(endpoint, route, body, signal) {
   const response = await fetch(`${endpoint.url}${route}`, {
     method: "POST",
     headers: { authorization: `Bearer ${endpoint.token}`, "content-type": "application/json" },
     body: JSON.stringify(body),
+    redirect: "error",
     signal
   });
   const result = await response.json();
@@ -241,6 +250,98 @@ async function bridgeRequest(route, body = {}, signal) {
     throw error;
   }
   return result;
+}
+
+function diagnosticPathExists(file, directory = false) {
+  try {
+    const stat = fs.statSync(file);
+    return directory ? stat.isDirectory() : stat.isFile();
+  } catch {
+    return false;
+  }
+}
+
+export async function doctor({ feature } = {}, {
+  root = reviewerRoot, findCommand = resolveCommand, write = console.log
+} = {}) {
+  if (feature !== undefined && !feature.trim()) throw new Error("--feature requires a name.");
+  const setupHint = `Run ${platformExample('setup --project-root "<project-directory>"')}.`;
+  const startHint = `Run 'just server' or '${platformExample("ensure")}'.`;
+  let nextStep;
+  const check = (label, ok, detail, hint) => {
+    write(`[${ok ? "OK" : "FAIL"}] ${label}${detail ? ` (${detail})` : ""}`);
+    if (!ok) nextStep ??= hint;
+  };
+
+  for (const command of ["git", "node", "npm", "claude", "codex"]) {
+    const found = Boolean(findCommand(command));
+    const supported = command !== "node" || Number(process.versions.node.split(".")[0]) >= 22;
+    check(command, found && supported,
+      !found ? "missing from PATH" : supported ? undefined : "requires Node.js 22 or newer",
+      command === "node" ? "Install Node.js 22 or newer and put it on PATH." : `Install ${command} or add it to PATH.`);
+  }
+
+  let projectRoot;
+  let configProblem;
+  try {
+    projectRoot = readJson(path.join(root, "bridge.local.json"))?.projectRoot;
+    if (typeof projectRoot !== "string" || !path.isAbsolute(projectRoot)) configProblem = "invalid project binding";
+  } catch (error) {
+    configProblem = error.code === "ENOENT" ? "missing" : "unreadable or invalid";
+  }
+  check("Reviewer configuration", !configProblem, configProblem, setupHint);
+  if (!configProblem) {
+    const projectExists = diagnosticPathExists(projectRoot, true);
+    check("Bound project directory", projectExists, projectExists ? projectRoot : "missing or inaccessible",
+      "Restore access to the project directory configured in bridge.local.json.");
+  } else {
+    write("[SKIP] Bound project directory (requires reviewer configuration)");
+  }
+  check("Broker build", diagnosticPathExists(path.join(root, "dist", "broker.js")), undefined, setupHint);
+  check("Claude hook settings", diagnosticPathExists(path.join(root, "claude-bridge.settings.json")), undefined, setupHint);
+
+  let endpoint;
+  let brokerProblem;
+  try {
+    endpoint = readJson(path.join(root, "runtime", "endpoint.json"));
+    const url = new URL(endpoint?.url);
+    // The local broker binds to IPv4 loopback. Never send its token elsewhere.
+    if (url.origin !== endpoint.url || url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port ||
+        typeof endpoint.token !== "string" || !endpoint.token.trim()) {
+      brokerProblem = "invalid endpoint metadata";
+    }
+  } catch (error) {
+    brokerProblem = error.code === "ENOENT" ? "endpoint file missing" : "unreadable or invalid endpoint metadata";
+  }
+  if (!brokerProblem && !await brokerIsHealthy(endpoint, 2000).catch(() => false)) {
+    brokerProblem = "health check failed";
+  }
+  check("Broker", !brokerProblem, brokerProblem,
+    `${startHint} If startup fails, check runtime/bridge.log.`);
+
+  if (feature !== undefined && brokerProblem) {
+    write("[SKIP] Pair status (requires a reachable broker)");
+  } else if (feature !== undefined) {
+    try {
+      const pair = await bridgeRequestAt(endpoint, "/status", { feature }, AbortSignal.timeout(2000));
+      if (typeof pair?.reviewerConnected !== "boolean" || typeof pair.mode !== "string" || typeof pair.status !== "string") {
+        throw new Error("Invalid pair status");
+      }
+      check("Pair status", true);
+      write(`  Mode: ${pair.mode}${pair.activity ? ` (${pair.activity})` : ""} | Status: ${pair.status}`);
+      write(`  Reviewer: ${pair.reviewerConnected ? "connected" : "disconnected"}`);
+      write(`  Pending checkpoint: ${pair.pending?.id ?? "none"}`);
+      write(`  Queued feedback: ${pair.queuedClaudeContext || pair.explicitClaudeMessage ? "yes" : "no"}`);
+    } catch (error) {
+      if (error.status === 404) {
+        check("Pair status", false, "unknown feature", `Run 'just pairs' or '${platformExample("pairs")}' to list feature names.`);
+      } else {
+        check("Pair status", false, "status request failed", "Retry doctor and check runtime/bridge.log if the problem persists.");
+      }
+    }
+  }
+  if (nextStep) write(`Next step: ${nextStep}`);
+  return !nextStep;
 }
 
 export async function readSessionReport(feature, full = false, request = bridgeRequest) {
@@ -1297,6 +1398,7 @@ function usage() {
   console.log("Worktrees: start-pair --with-worktree (alias --wt) reuses --feature as the worktree name; --worktree <name> overrides it.");
   console.log("Folder/tool access: folders <list|add|remove> [path ...]; tools --project-root <registered folder>; permissions");
   console.log("Terminals: create/setup/start-pair --terminal <auto|herdr|print> (herder is an alias); terminal [auto|herdr|print] shows or saves the instance default. Herdr uses hc on PATH.");
+  console.log("Diagnostics: doctor [--feature <name>] checks local setup, broker health, and optional pair status.");
   console.log("Pair monitoring: watch --feature <name> [--json] [--until <state>]; review-options --feature <name> [--interim <skip|review>] [--delivery next-prompt]");
   console.log("Work leases: lock acquire|run <name> --feature <name> --mode shared|exclusive [--ttl <minutes>] [--wait]; lock release <name> --feature <name> --lease-id <id>; lock status [--json]");
   console.log("Automatic queued revisions (preview): start-pair --feature <name> --auto-delivery.");
@@ -1327,6 +1429,10 @@ export async function main(argv = process.argv.slice(2)) {
     : startReviewer(options, passthrough);
   if (command === "ensure") return void await ensureBridge();
   if (command === "pairs") return listPairs();
+  if (command === "doctor") {
+    if (!await doctor(options)) process.exitCode = 1;
+    return;
+  }
   if (command === "report") return report(options);
   if (command === "watch") return watch(options);
   if (command === "review-options") return reviewOptions(options);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -12,6 +13,7 @@ import {
   configurePairMode,
   claudeSettings,
   codexConfig,
+  doctor,
   folderToolId,
   syncPermissionConfig,
   parseArguments,
@@ -48,6 +50,100 @@ test("rejects unknown CLI options", () => {
   assert.doesNotThrow(() => validateCommandArguments("report", { feature: "x", full: true }, []));
   assert.doesNotThrow(() => validateCommandArguments("start-pair", { feature: "x", worktree: "feature-x" }, []));
   assert.doesNotThrow(() => validateCommandArguments("pairs", {}, []));
+  assert.doesNotThrow(() => validateCommandArguments("doctor", { feature: "feature x" }, []));
+});
+
+function doctorFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-doctor-"));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const run = async (feature) => {
+    const lines = [];
+    const healthy = await doctor({ feature }, { root, findCommand: () => true, write: (line) => lines.push(line) });
+    return { healthy, output: lines.join("\n") };
+  };
+  const put = (file, value) => fs.writeFileSync(path.join(root, file), JSON.stringify(value));
+  return { root, run, put };
+}
+
+test("doctor reports missing setup and skips pair status without a broker", async (t) => {
+  const { run } = doctorFixture(t);
+  const { healthy, output } = await run("feature one");
+  assert.equal(healthy, false);
+  assert.match(output, /\[FAIL\] Reviewer configuration \(missing\)/);
+  assert.match(output, /\[SKIP\] Bound project directory/);
+  assert.match(output, /\[FAIL\] Broker build/);
+  assert.match(output, /\[FAIL\] Claude hook settings/);
+  assert.match(output, /\[FAIL\] Broker \(endpoint file missing\)/);
+  assert.match(output, /\[SKIP\] Pair status/);
+  assert.match(output, /Next step: .*setup --project-root/);
+});
+
+test("doctor checks broker and optional pair state without printing stored content", async (t) => {
+  const { root, run, put } = doctorFixture(t);
+  fs.mkdirSync(path.join(root, "dist"));
+  fs.mkdirSync(path.join(root, "runtime"));
+  put("bridge.local.json", { projectRoot: root });
+  put("dist/broker.js", "");
+  put("claude-bridge.settings.json", {});
+  const requests = [];
+  let healthStatus = 200;
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push({ route: req.url, auth: req.headers.authorization, body });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/health") {
+      res.statusCode = healthStatus;
+      return res.end(JSON.stringify({ ok: healthStatus === 200 }));
+    }
+    if (JSON.parse(body).feature !== "feature one") {
+      res.statusCode = 404;
+      return res.end(JSON.stringify({ error: "unknown feature" }));
+    }
+    res.end(JSON.stringify({
+      mode: "manual", activity: "active", status: "waiting-user", reviewerConnected: false,
+      pending: { id: "checkpoint-id", claudeMessage: "private handoff" },
+      explicitClaudeMessage: { preview: "private feedback" }
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = "private endpoint token";
+  const url = `http://127.0.0.1:${server.address().port}`;
+  put("runtime/endpoint.json", { url: "http://example.invalid:1234", token });
+  const invalid = await run();
+  assert.equal(invalid.healthy, false);
+  assert.match(invalid.output, /invalid endpoint metadata/);
+  assert.doesNotMatch(invalid.output, /example\.invalid|private endpoint token/);
+  assert.deepEqual(requests, []);
+
+  put("runtime/endpoint.json", { url, token });
+  healthStatus = 503;
+  const unavailable = await run("feature one");
+  assert.equal(unavailable.healthy, false);
+  assert.match(unavailable.output, /health check failed/);
+  assert.match(unavailable.output, /Next step: .*just server.*runtime\/bridge\.log/);
+  assert.match(unavailable.output, /\[SKIP\] Pair status/);
+  assert.deepEqual(requests.map(({ route }) => route), ["/health"]);
+
+  healthStatus = 200;
+  const noFeature = await run();
+  assert.equal(noFeature.healthy, true);
+  assert.doesNotMatch(noFeature.output, /Pair status|Next step/);
+  const known = await run("feature one");
+  assert.equal(known.healthy, true);
+  assert.match(known.output, /Status: waiting-user/);
+  assert.match(known.output, /Reviewer: disconnected/);
+  assert.match(known.output, /Pending checkpoint: checkpoint-id/);
+  assert.match(known.output, /Queued feedback: yes/);
+  assert.doesNotMatch(known.output, /private (handoff|feedback|endpoint token)|Next step/);
+  assert.deepEqual(requests.at(-1), {
+    route: "/status", auth: `Bearer ${token}`, body: '{"feature":"feature one"}'
+  });
+  const unknown = await run("unknown");
+  assert.equal(unknown.healthy, false);
+  assert.match(unknown.output, /\[FAIL\] Pair status \(unknown feature\)/);
+  assert.match(unknown.output, /Next step: .*just pairs/);
 });
 
 test("pair launch locks isolate features and roles and release after exit or failure", () => {

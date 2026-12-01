@@ -314,7 +314,9 @@ as do completed question advisories, pull reviews, manual or once decisions,
 and automatic reviews that pause or require a user prompt. Unattended automatic
 progress and silently deferred interim reviews do not notify.
 
-Use `$bridge-status` to inspect routing and checkpoint state. The live report
+Run `just doctor [feature]` in a regular terminal to check reviewer setup,
+broker health, and optional pair status. Use `$bridge-status` for detailed
+routing and checkpoint state. The live report
 contains every checkpoint created for the feature during the current bridge
 server session, regardless of mode, without invoking either model:
 
