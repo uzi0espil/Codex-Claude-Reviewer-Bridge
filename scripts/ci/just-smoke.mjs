@@ -10,14 +10,14 @@ import { fileURLToPath } from "node:url";
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-just-"));
 
-function invoke(args) {
+function invoke(args, expectedExit = 0) {
   const result = spawnSync("just", ["--justfile", path.join(fixture, "justfile"), ...args], {
     cwd: fixture,
     encoding: "utf8",
     windowsHide: true,
   });
   if (result.error) throw result.error;
-  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(result.status, expectedExit, result.stderr || result.stdout);
   return JSON.parse(result.stdout.trim());
 }
 
@@ -26,7 +26,7 @@ try {
   fs.copyFileSync(path.join(repositoryRoot, "justfile"), path.join(fixture, "justfile"));
   fs.writeFileSync(
     path.join(fixture, "scripts", "reviewer.mjs"),
-    "export async function main(args) { console.log(JSON.stringify(args)); }\n",
+    "export async function main(args) { console.log(JSON.stringify(args)); if (args[1] === '--feature' && args[2] === 'missing feature') process.exitCode = 1; }\n",
     "utf8",
   );
 
@@ -66,6 +66,9 @@ try {
   );
   assert.deepEqual(invoke(["terminal", "herdr"]), ["terminal", "herdr"]);
   assert.deepEqual(invoke(["pairs"]), ["pairs"]);
+  assert.deepEqual(invoke(["doctor"]), ["doctor"]);
+  assert.deepEqual(invoke(["doctor", "feature name"]), ["doctor", "--feature", "feature name"]);
+  assert.deepEqual(invoke(["doctor", "missing feature"], 1), ["doctor", "--feature", "missing feature"]);
   assert.deepEqual(invoke(["lock", "run", "machine-load", "--feature", "feature name", "--mode", "exclusive", "--", "node", "a b.mjs"]),
     ["lock", "run", "machine-load", "--feature", "feature name", "--mode", "exclusive", "--", "node", "a b.mjs"]);
   assert.deepEqual(invoke(["watch", "feature name", "--json", "--until", "paused"]),

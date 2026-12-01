@@ -44,7 +44,9 @@ export function stageNpmPackage() {
     const sourcePath = path.join(repositoryRoot, relative);
     const destinationPath = path.join(packageRoot, relative);
     fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
-    fs.cpSync(sourcePath, destinationPath, { recursive: true });
+    // Keep packaged text identical in LF and CRLF checkouts.
+    const contents = fs.readFileSync(sourcePath, "utf8").replaceAll("\r\n", "\n");
+    fs.writeFileSync(destinationPath, contents, "utf8");
   }
   fs.writeFileSync(path.join(packageRoot, "package.json"), `${JSON.stringify(metadata, null, 2)}\n`);
   if (process.platform !== "win32") fs.chmodSync(path.join(packageRoot, "scripts", "npm-bootstrap.mjs"), 0o755);
