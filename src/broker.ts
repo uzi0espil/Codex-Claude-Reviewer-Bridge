@@ -9,6 +9,7 @@ import { AppServerClient, CompletedTurn, StartedTurn } from "./app-server.js";
 import { AppServerProxy } from "./app-server-proxy.js";
 import { endpointPath, featureKey, logPath, reviewerRoot, runtimeDirectory } from "./paths.js";
 import { StateStore } from "./store.js";
+import { idleTransition, maxIdleMinutes } from "./pair-idle.js";
 import { AutoReviewDecision, BridgeMode, ClaudeHookInput, EndpointFile, FeaturePair, PairTransition } from "./types.js";
 import { buildPulledReviewPrompt, buildReviewContextSeed, buildReviewPrompt, reviewContextSnapshot } from "./review-prompt.js";
 import { autoRoundLimitError, autoRoundLimitForMode, modeAfterUserDecision, reviewTurnCompletion } from "./mode-policy.js";
@@ -759,6 +760,7 @@ function publicPair(pair: FeaturePair): Record<string, unknown> {
   return {
     ...pair,
     events: undefined,
+    idleWait: pair.idleMinutes === 0 ? undefined : pair.idleWait,
     workLeases: undefined,
     leases: leases.active(pair),
     claudeChannel: undefined,
@@ -871,6 +873,14 @@ function routeLease(route: string, res: ServerResponse, body: any): void {
   }
 }
 
+function currentAutoOutcome(pair: FeaturePair): "pass" | "needs_user" | undefined {
+  const latest = pair.events?.findLast((event) => event.type === "review-finished");
+  if (pair.mode !== "auto" || (pair.activity ?? "active") !== "active") return;
+  if (pair.status === "passed" && latest?.decision === "pass" && latest.outcome === "passed") return "pass";
+  if (pair.status === "waiting-user" && latest?.decision === "needs_user" &&
+      latest.outcome === "waiting-user" && latest.checkpointId === pair.pending?.id) return "needs_user";
+}
+
 function watchPair(pair: FeaturePair, res: ServerResponse, after: number | undefined): void {
   const read = () => {
     const events = pair.events ?? [];
@@ -879,6 +889,8 @@ function watchPair(pair: FeaturePair, res: ServerResponse, after: number | undef
       return { cursor, snapshot: { feature: pair.feature, mode: pair.mode, activity: pair.activity ?? "active",
         status: pair.status, checkpointId: pair.pending?.id, standbyReason: pair.standby?.reason,
         nextRetryAt: pair.standby?.nextRetryAt, feedbackQueued: Boolean(pair.queuedClaudeContext || pair.explicitClaudeMessage),
+        idleWait: pair.idleMinutes === 0 ? undefined : pair.idleWait,
+        autoOutcome: currentAutoOutcome(pair),
         leases: leases.active(pair) } };
     }
     if (after > cursor || after < cursor - events.length) {
@@ -946,10 +958,14 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
       }
       return watchPair(pair, res, after);
     }
+    if (body.idleMinutes !== undefined &&
+        (!Number.isSafeInteger(body.idleMinutes) || body.idleMinutes < 0 || body.idleMinutes > maxIdleMinutes)) {
+      return send(res, 400, { error: `idleMinutes must be an integer from 0 to ${maxIdleMinutes}.` });
+    }
     if ((body.skipInterimReviews !== undefined && typeof body.skipInterimReviews !== "boolean") ||
         (body.delivery !== undefined && body.delivery !== "next-prompt") ||
-        (body.skipInterimReviews === undefined && body.delivery === undefined)) {
-      return send(res, 400, { error: "Set skipInterimReviews to a boolean or delivery to next-prompt." });
+        (body.skipInterimReviews === undefined && body.delivery === undefined && body.idleMinutes === undefined)) {
+      return send(res, 400, { error: "Set skipInterimReviews, delivery, or idleMinutes." });
     }
     if (body.delivery === "next-prompt") {
       store.update(pair.feature, (value) => { value.claudeChannel = undefined; });
@@ -957,6 +973,7 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
     }
     return send(res, 200, publicPair(store.update(pair.feature, (value) => {
       if (body.skipInterimReviews !== undefined) value.skipInterimReviews = body.skipInterimReviews;
+      if (body.idleMinutes !== undefined) value.idleMinutes = body.idleMinutes;
       if (body.delivery === "next-prompt") {
         value.claudeChannelAttempt = undefined;
         value.queuedClaudeRevisionSessionId = undefined;
@@ -1324,6 +1341,7 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
     const pair = store.update(String(body.feature), (value) => {
       recordClaudeSession(value, input.session_id, true);
       if (value.claudeChannel) value.claudeChannel.ready = false;
+      if (input.prompt) value.idleWait = undefined;
     });
     await reconcileChannelReceipt(pair, input);
     if (input.prompt) standby.capture(pair, { kind: "prompt", content: input.prompt, sessionId: input.session_id });
@@ -1372,6 +1390,7 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
       } else if (!samePath(value.projectRoot, input.cwd)) {
         throw new Error(`Claude session cwd '${input.cwd}' does not match paired root '${value.projectRoot}'.`);
       }
+      if (value.claudeSessionId !== input.session_id) value.idleWait = undefined;
       recordClaudeSession(value, input.session_id, false);
       if (value.claudeChannel?.sessionId === input.session_id) value.claudeChannel.ready = true;
     });
@@ -1391,6 +1410,7 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
     }
     store.update(feature, (value) => {
       recordClaudeSession(value, input.session_id, true);
+      value.idleWait = undefined;
       value.questionAdvisoryQueue = [...(value.questionAdvisoryQueue ?? []), advisory];
       value.seenQuestionAdvisoryIds = [...(value.seenQuestionAdvisoryIds ?? []), advisory.id].slice(-100);
     });
@@ -1542,6 +1562,21 @@ export async function main(testClient?: AppServerClient): Promise<void> {
     if (pair.mode === "auto" && (pair.pending || pair.activity === "catching-up")) standby.enter(pair.feature, "broker-restart");
     standby.armRetry(pair);
   }
+
+  const idleTimer = setInterval(() => {
+    const now = Date.now();
+    for (const pair of store.all()) {
+      const event = idleTransition(pair, now);
+      if (!event) continue;
+      try {
+        store.update(pair.feature, (value) => {
+          value.idleWait = { ...value.idleWait!, reportedAt: new Date(now).toISOString() };
+        }, event);
+      } catch (error) {
+        log(`Could not record idle wait for ${pair.feature}: ${String(error)}`);
+      }
+    }
+  }, 1_000).unref();
   const server = http.createServer((req, res) => {
     void route(req, res, appServerUrl).catch((error) => {
       log(`HTTP error: ${String(error)}`);
@@ -1578,6 +1613,7 @@ export async function main(testClient?: AppServerClient): Promise<void> {
     log("Bridge shutting down.");
     if (process.env.HC_TERMINAL_ID) console.log("Shared review bridge stopping.");
     standby.close();
+    clearInterval(idleTimer);
     leases.close();
     for (const response of watchResponses) response.destroy();
     for (const pendingId of [...waiters.keys()]) release(pendingId, { kind: "allow" });

@@ -242,6 +242,25 @@ test("reads the live session report from the broker with optional full content",
   });
 });
 
+test("watch matches only completed decision outcomes and can match an existing alert", async () => {
+  const lines = [];
+  const events = [
+    { type: "review-finished", decision: "pass", outcome: "start-failed" },
+    { type: "review-finished", decision: "needs_user", outcome: "waiting-user" },
+    { type: "cancelled" }
+  ];
+  await watch({ feature: "feature", json: true, until: "pair-idle,needs_user,pass" },
+    async () => ({ cursor: 3, events }), (line) => lines.push(JSON.parse(line)));
+  assert.deepEqual(lines, events.slice(0, 2));
+  const idleWait = { since: "2026-01-01T00:00:00Z", reportedAt: "2026-01-01T00:10:00Z", reason: "interim-skipped" };
+  let requests = 0;
+  await watch({ feature: "feature", until: "pair-idle,pass" }, async (_, { after }) => {
+    assert.equal(++requests, 1);
+    assert.equal(after, undefined);
+    return { cursor: 4, snapshot: { status: "waiting-claude", idleWait } };
+  }, (line) => assert.match(line, /no progress since.*interim reviews skipped/));
+});
+
 test("watch reconnects, recovers from a stale cursor, and exits on a future matching transition", async () => {
   const cursors = [];
   const lines = [];
@@ -263,7 +282,7 @@ test("watch reconnects, recovers from a stale cursor, and exits on a future matc
       default: assert.fail("Unexpected watch request after the matching transition");
     }
   };
-  await watch({ feature: "Feature One", json: true, until: "paused" }, request, (line) => lines.push(JSON.parse(line)));
+  await watch({ feature: "Feature One", json: true, until: "pass, paused, pair-idle" }, request, (line) => lines.push(JSON.parse(line)));
   assert.deepEqual(cursors, [undefined, 5, 5, 6, undefined, undefined, 310]);
   assert.deepEqual(lines, [
     { type: "snapshot", feature: "Feature One", status: "idle", cursor: 5 },

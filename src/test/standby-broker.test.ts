@@ -350,12 +350,17 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   const waitingWatch = call("/watch", { after: cursor });
   assert.equal((await status()).skipInterimReviews, false);
   assert.equal((await call("/pair/review-options", { skipInterimReviews: true })).value.skipInterimReviews, true);
+  assert.equal((await call("/pair/review-options", { idleMinutes: -1 })).status, 400);
+  assert.equal((await call("/pair/review-options", { idleMinutes: 1 })).value.idleMinutes, 1);
   const beforeSkip = nextTurn;
   const tasks = [{ id: "task-2", type: "shell", status: "running" }];
   for (const message of ["First skipped handoff", "Second skipped handoff"]) {
     assert.equal((await hook("stop", { last_assistant_message: message, background_tasks: tasks })).value.kind, "allow");
   }
   assert.equal((await waitingWatch).value.events[0].type, "interim-skipped");
+  const idleWait = (await status()).idleWait;
+  assert.equal(idleWait.reason, "interim-skipped");
+  assert.equal(idleWait.reportedAt, undefined);
   assert.equal((await status()).pending, undefined);
   assert.equal(nextTurn, beforeSkip);
   const beforeFinal = once(broker!, "exit");
@@ -363,6 +368,7 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   await beforeFinal;
   await start();
   assert.equal((await status()).skipInterimReviews, true);
+  assert.deepEqual((await status()).idleWait, idleWait);
   const finalStop = hook("stop", { last_assistant_message: "Final handoff after skipped reviews" });
   const finalReview = await waitFor(status, (value) => Boolean(value.pending?.codexTurnId));
   assert.equal(finalReview.pending.source, "stop");
@@ -373,6 +379,8 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   await call("/auto-decision", { checkpointId: finalReview.pending.id, decision: "needs_user", openItems: [] });
   finish(finalReview.pending.codexTurnId, "This review requires a user decision.");
   await waitFor(status, (value) => value.status === "waiting-user");
+  assert.equal((await status()).idleWait, undefined);
+  assert.equal((await call("/watch")).value.snapshot.autoOutcome, "needs_user");
   const pausedEvents = (await call("/watch", { after: cursor })).value.events;
   assert.deepEqual(pausedEvents.map((event: any) => event.type), [
     "interim-skipped", "interim-skipped", "broker-restarted", "checkpoint-created", "review-started", "review-finished", "paused"

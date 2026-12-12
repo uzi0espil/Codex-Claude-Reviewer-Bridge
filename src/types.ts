@@ -83,7 +83,7 @@ export interface StoredWorkLease extends WorkLease {
 }
 
 export interface PairTransition {
-  type: "broker-restarted" | "checkpoint-created" | "checkpoint-superseded" | "interim-skipped"
+  type: "broker-restarted" | "checkpoint-created" | "checkpoint-superseded" | "interim-skipped" | "pair-idle"
     | "review-started" | "review-finished" | "paused" | "published" | "cancelled"
     | "feedback-queued" | "feedback-dispatch-claimed" | "feedback-delivered" | "standby-entered" | "standby-left" | "standby-retry-scheduled"
     | "lease-granted" | "lease-released" | "lease-expired" | "lease-owner-exited" | "lease-restored" | "lease-draining" | "lease-armed";
@@ -95,6 +95,7 @@ export interface PairTransition {
   outcome?: string;
   delivery?: "next-prompt" | "stop-hook" | "claude-channel";
   nextRetryAt?: string;
+  idleSince?: string;
 }
 
 export interface PairEvent extends PairTransition {
@@ -127,6 +128,12 @@ export interface FeaturePair {
   events?: PairEvent[];
   workLeases?: StoredWorkLease[];
   skipInterimReviews?: boolean;
+  idleMinutes?: number;
+  idleWait?: {
+    since: string;
+    reason: "interim-skipped" | "awaiting-claude-handoff";
+    reportedAt?: string;
+  };
   activity?: "active" | "standby" | "catching-up";
   standby?: {
     reason: StandbyReason;
