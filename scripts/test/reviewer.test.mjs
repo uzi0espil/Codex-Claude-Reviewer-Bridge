@@ -22,6 +22,7 @@ import {
   main,
   usage,
   folderToolId,
+  leaseNotice,
   syncPermissionConfig,
   parseArguments,
   pairedCodexArguments,
@@ -46,6 +47,52 @@ test("parses CLI options and preserves tool arguments", () => {
       passthrough: ["--model", "gpt-5", "a'b"]
     }
   );
+});
+
+test("formats lease grant and release notices", () => {
+  const lease = {
+    id: "3f2a9c1e-0000-4000-8000-000000000000", name: "machine-load", feature: "api-retry",
+    mode: "shared", grantedAt: "2026-01-05T14:13:46.017Z", expiresAt: "2026-01-05T15:13:46.017Z"
+  };
+  const solo = {
+    id: "7a1b2c3d-0000-4000-8000-000000000000", name: "machine-load", holder: "solo:worker",
+    mode: "shared", grantedAt: "2026-01-05T14:13:46.017Z", expiresAt: "2026-01-05T15:13:46.017Z"
+  };
+  assert.equal(leaseNotice("granted", lease),
+    "lease granted: machine-load shared 3f2a9c1e-0000-4000-8000-000000000000 ttl=60m at 2026-01-05T14:13:46.017Z");
+  assert.equal(leaseNotice("granted", solo),
+    "lease granted: machine-load (solo:worker) shared 7a1b2c3d-0000-4000-8000-000000000000 ttl=60m at 2026-01-05T14:13:46.017Z");
+  assert.equal(leaseNotice("released", lease, { at: new Date("2026-01-05T14:14:48.807Z"), exitCode: 0 }),
+    "lease released: 3f2a9c1e-0000-4000-8000-000000000000 at 2026-01-05T14:14:48.807Z (exit 0)");
+  assert.equal(leaseNotice("released", lease, {
+    at: "2026-01-05T14:14:48.807Z", exitCode: null, signal: "SIGTERM", reason: "Workload stopped by SIGTERM."
+  }), "lease released: 3f2a9c1e-0000-4000-8000-000000000000 at 2026-01-05T14:14:48.807Z (signal SIGTERM; Workload stopped by SIGTERM.)");
+  assert.equal(leaseNotice("released", lease, {
+    at: "2026-01-05T14:14:48.807Z", reason: "spawn missing ENOENT"
+  }), "lease released: 3f2a9c1e-0000-4000-8000-000000000000 at 2026-01-05T14:14:48.807Z (not started; spawn missing ENOENT)");
+  assert.equal(leaseNotice("absent", lease, { exitCode: 0 }),
+    "lease already absent: 3f2a9c1e-0000-4000-8000-000000000000 (exit 0)");
+  assert.deepEqual(JSON.parse(leaseNotice("granted", lease, { json: true })), {
+    event: "lease-granted", id: lease.id, name: "machine-load", feature: "api-retry", mode: "shared",
+    ttlMinutes: 60, grantedAt: lease.grantedAt, expiresAt: lease.expiresAt
+  });
+  assert.deepEqual(JSON.parse(leaseNotice("granted", solo, { json: true })), {
+    event: "lease-granted", id: solo.id, name: "machine-load", holder: "solo:worker", mode: "shared",
+    ttlMinutes: 60, grantedAt: solo.grantedAt, expiresAt: solo.expiresAt
+  });
+  assert.deepEqual(JSON.parse(leaseNotice("released", lease, { json: true, at: new Date("2026-01-05T14:14:48.807Z"), exitCode: 2 })), {
+    event: "lease-released", id: lease.id, releasedAt: "2026-01-05T14:14:48.807Z", exitCode: 2
+  });
+  assert.deepEqual(JSON.parse(leaseNotice("released", lease, {
+    json: true, at: "2026-01-05T14:14:48.807Z", exitCode: null, signal: "SIGKILL", reason: "Work lease owner exited."
+  })), {
+    event: "lease-released", id: lease.id, releasedAt: "2026-01-05T14:14:48.807Z",
+    exitCode: null, signal: "SIGKILL", reason: "Work lease owner exited."
+  });
+  assert.deepEqual(JSON.parse(leaseNotice("absent", lease, { json: true, exitCode: 0 })), {
+    event: "lease-absent", id: lease.id, exitCode: 0
+  });
+  assert.throws(() => leaseNotice("released", lease, { exitCode: 0 }), /Release notice requires a broker release timestamp/);
 });
 
 test("rejects unknown CLI options", () => {

@@ -76,13 +76,18 @@ export class WorkLeases {
     return [...this.store.soloWorkLeases(), ...this.store.all().flatMap((pair) => pair.workLeases ?? [])];
   }
 
-  private record(lease: StoredWorkLease, type: PairTransition["type"], replacement?: StoredWorkLease): void {
+  private record(
+    lease: StoredWorkLease,
+    type: PairTransition["type"],
+    replacement?: StoredWorkLease,
+    recordedLease: StoredWorkLease = replacement ?? lease
+  ): void {
     const pair = lease.feature ? this.store.get(lease.feature) : undefined;
     if (lease.feature && !pair) throw new LeaseError(404, "Unknown feature.");
     const current = pair ? pair.workLeases ?? [] : this.store.soloWorkLeases();
     const leases = current.filter(({ id }) => id !== lease.id);
     if (replacement) leases.push(replacement);
-    if (pair) this.store.setWorkLeases(pair, leases, { type, lease: publicLease(replacement ?? lease) });
+    if (pair) this.store.setWorkLeases(pair, leases, { type, lease: publicLease(recordedLease) });
     else this.store.setSoloWorkLeases(leases);
   }
 
@@ -196,8 +201,10 @@ export class WorkLeases {
       return publicLease(armed);
     }
     if (action === "release") {
-      this.record(lease, "lease-released");
+      const released: StoredWorkLease = { ...lease, releasedAt: new Date(this.now()).toISOString() };
+      this.record(lease, "lease-released", undefined, released);
       this.tick();
+      return publicLease(released);
     }
     return publicLease(lease);
   }

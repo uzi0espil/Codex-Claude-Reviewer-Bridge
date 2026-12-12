@@ -359,6 +359,9 @@ confirms the container workload stopped.
 
 TTL starts at grant and defaults to 30 minutes (range 1–1440). A manual grant
 ends at expiry or Claude launcher exit. Finish the work before releasing it.
+`lock run` logs broker grant/release times to stderr (with `--json`, as JSON
+objects alongside workload stderr; stdout is preserved) and sets
+`REVIEW_BRIDGE_LEASE_ID`.
 `lock run` stops the foreground workload on lease loss and holds the lock
 through cleanup. If `cleanup-required` persists, verify the workload stopped
 before releasing its ID. Restart restores unexpired grants and cleanup holds.

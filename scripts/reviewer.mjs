@@ -721,6 +721,50 @@ function formatLease(lease, now = Date.now()) {
   return `${lease.name} ${owner} ${lease.mode} age=${age}s ttl=${ttl}m remaining=${remaining}s id=${lease.id}${lease.draining ? ` cleanup-required=${lease.draining}` : ""}`;
 }
 
+function leaseOutcomeFields({ exitCode, signal, reason } = {}) {
+  return {
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(signal ? { signal } : {}),
+    ...(reason !== undefined ? { reason } : {})
+  };
+}
+
+function formatLeaseOutcome({ exitCode, signal, reason } = {}) {
+  const status = exitCode !== null && exitCode !== undefined ? `exit ${exitCode}`
+    : signal ? `signal ${signal}` : "not started";
+  return reason ? `${status}; ${reason}` : status;
+}
+
+export function leaseNotice(event, lease, { json = false, at, exitCode, signal, reason } = {}) {
+  if (event === "granted") {
+    const ttl = (Date.parse(lease.expiresAt) - Date.parse(lease.grantedAt)) / 60_000;
+    if (json) {
+      return JSON.stringify({
+        event: "lease-granted",
+        id: lease.id,
+        name: lease.name,
+        ...(lease.feature !== undefined ? { feature: lease.feature } : {}),
+        ...(lease.holder !== undefined ? { holder: lease.holder } : {}),
+        mode: lease.mode,
+        ttlMinutes: ttl,
+        grantedAt: lease.grantedAt,
+        expiresAt: lease.expiresAt
+      });
+    }
+    const holder = lease.holder ? ` (${lease.holder})` : "";
+    return `lease granted: ${lease.name}${holder} ${lease.mode} ${lease.id} ttl=${ttl}m at ${lease.grantedAt}`;
+  }
+  const outcome = leaseOutcomeFields({ exitCode, signal, reason });
+  if (event === "absent") {
+    if (json) return JSON.stringify({ event: "lease-absent", id: lease.id, ...outcome });
+    return `lease already absent: ${lease.id} (${formatLeaseOutcome(outcome)})`;
+  }
+  const releasedAt = at instanceof Date ? at.toISOString() : (at ?? lease.releasedAt);
+  if (!releasedAt) throw new Error("Release notice requires a broker release timestamp.");
+  if (json) return JSON.stringify({ event: "lease-released", id: lease.id, releasedAt, ...outcome });
+  return `lease released: ${lease.id} at ${releasedAt} (${formatLeaseOutcome(outcome)})`;
+}
+
 function watchLeaseOwner(feature, generation) {
   try {
     const owner = readJson(path.join(sessionLockPath(feature, "claude"), "owner.json"));
@@ -732,12 +776,14 @@ function watchLeaseOwner(feature, generation) {
   }
 }
 
-async function runWithLease(lease, generation, command, signal, processOwner) {
+async function runWithLease(lease, generation, command, signal, processOwner, { json = false } = {}) {
   const { leaseBinding, processGroupAlive, releaseWorkLease, stopLeaseCommand, waitForLeaseLoss } = await import("../dist/work-lease-client.js");
   const binding = leaseBinding(lease);
   const ownerAlive = processOwner ?? (() => watchLeaseOwner(lease.feature, generation));
   const monitor = new AbortController();
   let canRelease = true;
+  let childExit;
+  let failureReason;
   try {
     const invocation = externalInvocation(command[0], command.slice(1));
     await bridgeRequest("/lock/arm", binding, AbortSignal.any([signal, AbortSignal.timeout(2_000)]));
@@ -746,7 +792,8 @@ async function runWithLease(lease, generation, command, signal, processOwner) {
       throw new Error("The workload could not start within its lease.");
     }
     const child = spawn(invocation.command, invocation.args, {
-      env: invocation.env, stdio: "inherit", detached: process.platform !== "win32"
+      env: { ...invocation.env, REVIEW_BRIDGE_LEASE_ID: lease.id },
+      stdio: "inherit", detached: process.platform !== "win32"
     });
     canRelease = false;
     const exited = new Promise((resolve) => {
@@ -759,7 +806,10 @@ async function runWithLease(lease, generation, command, signal, processOwner) {
     const outcome = await Promise.race([exited, loss]);
     if (outcome.reason || (child.pid && process.platform !== "win32" && processGroupAlive(child.pid))) {
       await stopLeaseCommand(child);
-      await exited;
+      const settled = await exited;
+      if (!settled.error) childExit = { exitCode: settled.status ?? null, signal: settled.childSignal ?? null };
+    } else if (!outcome.error) {
+      childExit = { exitCode: outcome.status ?? null, signal: outcome.childSignal ?? null };
     }
     canRelease = true;
     if (outcome.error) throw outcome.error;
@@ -769,10 +819,18 @@ async function runWithLease(lease, generation, command, signal, processOwner) {
     if (!ownerAlive()) throw new Error("Work lease owner exited.");
     if (outcome.childSignal) throw new Error(`Workload stopped by ${outcome.childSignal}.`);
     process.exitCode = outcome.status ?? 1;
+  } catch (error) {
+    failureReason = error instanceof Error ? error.message : String(error);
+    throw error;
   } finally {
     monitor.abort();
-    if (canRelease) await releaseWorkLease(binding);
-    else console.error(`Lease ${lease.id} is held for cleanup. Check that the workload stopped before releasing it manually.`);
+    if (canRelease) {
+      const released = await releaseWorkLease(binding);
+      const details = { json, ...childExit, ...(failureReason !== undefined ? { reason: failureReason } : {}) };
+      console.error(released
+        ? leaseNotice("released", released, { ...details, at: released.releasedAt })
+        : leaseNotice("absent", lease, details));
+    } else console.error(`Lease ${lease.id} is held for cleanup. Check that the workload stopped before releasing it manually.`);
   }
 }
 
@@ -781,7 +839,7 @@ async function lock(options, positionals, command) {
   const flags = {
     status: ["json"],
     acquire: ["feature", "mode", "ttl", "wait", "json"],
-    run: ["feature", "holder", "mode", "ttl", "wait"],
+    run: ["feature", "holder", "mode", "ttl", "wait", "json"],
     release: ["feature", "holder", "lease-id"]
   };
   if (!Object.hasOwn(flags, action) || positionals.length !== (action === "status" ? 1 : 2) ||
@@ -840,8 +898,10 @@ async function lock(options, positionals, command) {
     const lease = await acquireWorkLease({
       feature, holder, name, generation, requestId: randomUUID(), mode, minutes, wait: options.wait === true
     }, interrupt.signal);
-    if (action === "run") await runWithLease(lease, generation, command, interrupt.signal, processOwner);
-    else console.log(options.json ? JSON.stringify(lease) : formatLease(lease));
+    if (action === "run") {
+      console.error(leaseNotice("granted", lease, { json: options.json }));
+      await runWithLease(lease, generation, command, interrupt.signal, processOwner, { json: options.json });
+    } else console.log(options.json ? JSON.stringify(lease) : formatLease(lease));
   } finally {
     process.off("SIGINT", abort);
     process.off("SIGTERM", abort);
@@ -1504,7 +1564,6 @@ async function create(options) {
   console.log("Starting the Codex-guided review-tool workflow.");
   run(process.execPath, [targetCli, "tools"], { cwd: destination });
 }
-
 
 const help = {
   create: ["Clone and initialize a reviewer", "--project-root <path>", "--project-root ../app --terminal print"],

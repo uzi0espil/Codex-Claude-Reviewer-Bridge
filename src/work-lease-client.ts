@@ -51,14 +51,13 @@ export async function waitForLeaseLoss(lease: WorkLease, ownerAlive: () => boole
   }
 }
 
-export async function releaseWorkLease(binding: LeaseBinding): Promise<void> {
+export async function releaseWorkLease(binding: LeaseBinding): Promise<WorkLease | undefined> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await bridgeRequest("/lock/release", binding, AbortSignal.timeout(1_000));
-      return;
+      return await bridgeRequest<WorkLease>("/lock/release", binding, AbortSignal.timeout(1_000));
     } catch (cause) {
       const error = cause as NodeJS.ErrnoException & { status?: number };
-      if (error.status === 404) return;
+      if (error.status === 404) return undefined;
       if (attempt >= 9 || !isTransient(error)) throw error;
       await delay(500);
     }
