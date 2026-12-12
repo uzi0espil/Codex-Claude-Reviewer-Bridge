@@ -281,7 +281,8 @@ adoption. Pair startup waits for server health before creating agent terminals.
 The same path handles startup requested inside an existing hc terminal. Failure
 to launch independently never falls back to a child broker inside that terminal.
 Non-herdr startup retains the detached process path. Existing healthy servers
-are reused; startup does not migrate or restart them. Endpoint metadata records
+are reused. If a live Herdr terminal holds the server name but fails the broker
+process check, startup prints its address and recovery commands. Endpoint metadata records
 `herdrTerminal` when available, and `just pairs` displays the server owner.
 
 The opt-in `node scripts/herdr-server-live-smoke.mjs` checks the real Windows/hc

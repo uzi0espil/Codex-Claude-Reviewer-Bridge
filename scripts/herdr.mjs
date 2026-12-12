@@ -25,6 +25,18 @@ export function herdrServerSpec({ executable, root, instanceId }) {
   };
 }
 
+export function herdrServerRecovery(address) {
+  return `After checking that terminal ${address} has no work you need, run 'hc kill ${address}' and 'hc rm ${address}', then retry.`;
+}
+
+function isBrokerCommand(argv, brokerPath) {
+  if (!Array.isArray(argv) || argv.length !== 2 || typeof argv[0] !== "string" ||
+      typeof argv[1] !== "string" || !path.isAbsolute(argv[1])) return false;
+  const normalize = (value) => process.platform === "win32" ? path.normalize(value).toLowerCase() : path.normalize(value);
+  return normalize(path.basename(argv[0])) === normalize(path.basename(process.execPath)) &&
+    normalize(argv[1]) === normalize(brokerPath);
+}
+
 export async function launchHerdrServer(options) {
   if (!options.executable) throw new Error("Independent bridge startup requires hc on PATH. Start the bridge from a long-lived context or install hc.");
   const help = options.run(options.executable, ["run", "--help"]).stdout;
@@ -35,12 +47,36 @@ export async function launchHerdrServer(options) {
   const name = spec.args[spec.args.indexOf("--name") + 1];
   const live = JSON.parse(options.run(options.executable, ["ls", "--json"]).stdout);
   if (!Array.isArray(live.terminals)) throw new Error("hc returned an unsupported terminal listing.");
-  let address = live.terminals.find((terminal) => terminal.state === "live" && terminal.name === name)?.address;
+  const existing = live.terminals.find((terminal) => terminal.state === "live" && terminal.name === name &&
+    typeof terminal.address === "string" && /^t[a-z0-9]+$/i.test(terminal.address));
+  let address;
+  if (existing) {
+    let terminal;
+    try { terminal = JSON.parse(options.run(spec.command, ["get", existing.address, "--json"]).stdout); }
+    catch (error) {
+      throw new Error(`Could not inspect Herdr server terminal ${existing.address}: ${error.message}. ${herdrServerRecovery(existing.address)}`);
+    }
+    if (terminal?.state !== "finished") {
+      const brokerPath = spec.args.at(-1);
+      const matchesLabels = spec.args.filter((argument) => argument.startsWith("bridge.")).every((label) => {
+        const [key, value] = label.split("=");
+        return terminal?.labels?.[key] === value;
+      });
+      if (terminal?.state !== "live" || terminal.address !== existing.address || terminal.name !== name || !matchesLabels ||
+          !isBrokerCommand(terminal.argv, brokerPath) ||
+          (terminal.foreground?.argv && !isBrokerCommand(terminal.foreground.argv, brokerPath))) {
+        throw new Error(`Herdr terminal ${existing.address} is using the bridge server name but is not running a verified broker. ${herdrServerRecovery(existing.address)}`);
+      }
+      address = existing.address;
+    }
+  }
   if (!address) {
     // An ambiguous reply must never fall back to a terminal-owned broker.
     try {
       const started = JSON.parse(options.run(spec.command, spec.args).stdout);
-      if (started.error || typeof started.address !== "string") throw new Error(JSON.stringify(started.error ?? started));
+      if (started.error || typeof started.address !== "string" || !/^t[a-z0-9]+$/i.test(started.address)) {
+        throw new Error(JSON.stringify(started.error ?? started));
+      }
       address = started.address;
     } catch (error) {
       throw new Error(`Independent bridge launch could not be confirmed: ${error.message}. Check 'hc ls --json' and retry; no in-terminal fallback was started.`);

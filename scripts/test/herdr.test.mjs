@@ -26,7 +26,7 @@ test("terminal choices normalize aliases and retain the platform default", async
 });
 
 const options = {
-  executable: "hc", root: "/reviewer's home", projectRoot: "/my project", instanceId: "instance-a",
+  executable: "hc", root: path.resolve("/reviewer's home"), projectRoot: "/my project", instanceId: "instance-a",
   feature: "don't flatten this", coderArgs: ["start-coder", "--feature", "don't flatten this", "--", "--model", "opus"],
   reviewerArgs: ["start-reviewer", "--feature", "don't flatten this"]
 };
@@ -45,24 +45,64 @@ test("shared servers use independent instance-scoped terminals rather than featu
   assert.equal(needsHerdrServer("auto", {}), false);
 });
 
-test("server startup reuses a live terminal and never falls back after an uncertain launch", async () => {
+test("server startup reuses a verified broker after an uncertain launch", async () => {
   const spec = herdrServerSpec(options);
   const name = spec.args[spec.args.indexOf("--name") + 1];
+  const labels = Object.fromEntries(spec.args.filter((argument) => argument.startsWith("bridge.")).map((label) => label.split("=")));
   let terminals = [], launches = 0;
   const run = (_, args) => {
     if (args.includes("--help")) return { stdout: "--bg --no-parent --outlive-parent --label" };
     if (args[0] === "ls") return { stdout: JSON.stringify({ terminals }) };
-    if (args[0] === "keep") { assert.deepEqual(args, ["keep", "t-server", "--off"]); return { stdout: '{}' }; }
+    if (args[0] === "get") return { stdout: JSON.stringify({ ...terminals[0], labels, argv: spec.args.slice(-2) }) };
+    if (args[0] === "keep") { assert.deepEqual(args, ["keep", "t91", "--off"]); return { stdout: '{}' }; }
     launches++;
     assert.deepEqual(args, spec.args);
-    terminals = [{ state: "live", address: "t-server", name }];
+    terminals = [{ state: "live", address: "t91", name }];
     throw new Error("lost reply");
   };
   await assert.rejects(launchHerdrServer({ ...options, run }), /no in-terminal fallback/);
-  assert.equal(await launchHerdrServer({ ...options, run, warn: () => {} }), "t-server");
+  assert.equal(await launchHerdrServer({ ...options, run, warn: () => {} }), "t91");
   assert.equal(launches, 1);
   await assert.rejects(launchHerdrServer({ ...options, executable: undefined }), /requires hc/);
   await assert.rejects(launchHerdrServer({ ...options, run: () => ({ stdout: "--bg --no-parent --label" }) }), /Update hc/);
+});
+
+test("server startup gives exact recovery commands for a live non-broker terminal", async () => {
+  const spec = herdrServerSpec(options);
+  const name = spec.args[spec.args.indexOf("--name") + 1];
+  const labels = Object.fromEntries(spec.args.filter((argument) => argument.startsWith("bridge.")).map((label) => label.split("=")));
+  const terminal = { address: "t92", name, state: "live" };
+  for (const metadata of [
+    { labels, argv: ["powershell.exe"] },
+    { labels, argv: spec.args.slice(-2), foreground: { argv: ["powershell.exe"] } },
+    { labels: {}, argv: spec.args.slice(-2) }
+  ]) {
+    const calls = [];
+    await assert.rejects(launchHerdrServer({ ...options, run(_, args) {
+      calls.push(args[0]);
+      if (args.includes("--help")) return { stdout: "--bg --no-parent --outlive-parent --label" };
+      if (args[0] === "ls") return { stdout: JSON.stringify({ terminals: [terminal] }) };
+      if (args[0] === "get") return { stdout: JSON.stringify({ ...terminal, ...metadata }) };
+      throw new Error("Unverified terminal should be left intact.");
+    } }), /hc kill t92.*hc rm t92/);
+    assert.deepEqual(calls, ["run", "ls", "get"]);
+  }
+});
+
+test("server startup can replace a terminal that finished during inspection", async () => {
+  const spec = herdrServerSpec(options);
+  const name = spec.args[spec.args.indexOf("--name") + 1];
+  const operations = [];
+  const result = await launchHerdrServer({ ...options, warn: () => {}, run(_, args) {
+    operations.push(args[0]);
+    if (args.includes("--help")) return { stdout: "--bg --no-parent --outlive-parent --label" };
+    if (args[0] === "ls") return { stdout: JSON.stringify({ terminals: [{ address: "t92", name, state: "live" }] }) };
+    if (args[0] === "get") return { stdout: '{"state":"finished"}' };
+    if (args[0] === "run") return { stdout: '{"address":"t93"}' };
+    return { stdout: '{}' };
+  } });
+  assert.equal(result, "t93");
+  assert.deepEqual(operations, ["run", "ls", "get", "run", "keep"]);
 });
 
 test("pair terminals never launch when independent server startup fails", async () => {
