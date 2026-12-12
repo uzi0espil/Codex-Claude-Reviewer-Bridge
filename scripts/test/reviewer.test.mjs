@@ -1,3 +1,4 @@
+import { stopLeaseProcessGroup } from "../../dist/work-lease-client.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -22,7 +23,6 @@ import {
   powershellQuote,
   readSessionReport,
   watch,
-  stopLeaseProcessGroup,
   shellQuote,
   systemBootTime,
   terminalLaunchSpec,

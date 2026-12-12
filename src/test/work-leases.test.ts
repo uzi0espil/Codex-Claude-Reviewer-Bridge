@@ -7,6 +7,7 @@ import test, { TestContext } from "node:test";
 import { StateStore } from "../store.js";
 import { WorkLease } from "../types.js";
 import { LeaseError, WorkLeases } from "../work-leases.js";
+import { liveProcessLeaseOwner, processLeaseOwner } from "../process-lease-owner.js";
 
 function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-leases-"));
@@ -24,12 +25,12 @@ function fixture(t: TestContext) {
   const manager = createManager(store);
   const request = (feature: string, mode: WorkLease["mode"] = "shared") =>
     ({ feature, mode, name: "machine-load", minutes: 1, generation: launches.get(feature)!, requestId: randomUUID() });
-  const requestLease = (input: ReturnType<typeof request>, wait = false) => {
+  const requestLease = (input: Parameters<WorkLeases["acquire"]>[0], wait = false) => {
     const response: (WorkLease | LeaseError)[] = [];
     const cancel = manager.acquire(input, wait, (result) => response.push(result));
     return { response, cancel };
   };
-  const release = (lease: WorkLease) => manager.operate(lease.feature, lease.name, lease.id, "release");
+  const release = (lease: WorkLease) => manager.operate(lease.feature, lease.name, lease.id, "release", lease.holder);
   return { store, filename, manager, request, requestLease, release, launches, createManager, advance: (ms: number) => { now += ms; } };
 }
 
@@ -52,6 +53,70 @@ test("shared holders coexist and queued exclusive work takes precedence", (t) =>
   assert.deepEqual(late, []);
   release(exclusive);
   assert.equal((late[0] as WorkLease).feature, "d");
+});
+
+test("solo and reviewer owners share the global queue and never impersonate a paired launch", (t) => {
+  const { store, filename, manager, request, requestLease, release, createManager } = fixture(t);
+  const solo = { holder: "solo:fixture" as const };
+  const reviewer = { holder: "reviewer" as const, feature: "a" };
+  const soloOwner = processLeaseOwner(solo);
+  const reviewerOwner = processLeaseOwner(reviewer);
+  t.after(() => { soloOwner.close(); reviewerOwner.close(); });
+  assert.equal(liveProcessLeaseOwner({ ...solo, generation: soloOwner.generation }), true);
+  assert.equal(liveProcessLeaseOwner({ ...reviewer, generation: soloOwner.generation }), false);
+  const [soloLease] = requestLease({
+    ...request("a"), feature: undefined, ...solo, generation: soloOwner.generation
+  }).response as WorkLease[];
+  const [claudeLease] = requestLease(request("a")).response as WorkLease[];
+  const leasedReview = { ...request("a"), ...reviewer, generation: reviewerOwner.generation };
+  const [reviewLease] = requestLease(leasedReview).response as WorkLease[];
+  assert.equal(store.get("a")?.workLeases?.length, 2);
+  assert.equal(store.get("solo:fixture"), undefined);
+  assert.equal(manager.active().length, 3);
+  assert.throws(() => manager.operate(undefined, soloLease.name, soloLease.id, "release", "solo:other"), /no longer held/);
+
+  const timed = requestLease(request("b", "exclusive"), true).response;
+  const late = requestLease(request("c"), true).response;
+  release(soloLease);
+  release(claudeLease);
+  assert.deepEqual(timed, []);
+  assert.deepEqual(late, []);
+  release(reviewLease);
+  assert.equal((timed[0] as WorkLease).mode, "exclusive");
+  assert.deepEqual(late, []);
+  release(timed[0] as WorkLease);
+  release(late[0] as WorkLease);
+
+  const [held] = requestLease({
+    ...request("a"), feature: undefined, ...solo, generation: soloOwner.generation
+  }).response as WorkLease[];
+  manager.operate(undefined, held.name, held.id, "arm", solo.holder);
+  manager.close();
+  const restarted = createManager(new StateStore(filename));
+  restarted.start();
+  assert.equal(restarted.active()[0].id, held.id);
+  soloOwner.close();
+  restarted.tick();
+  assert.equal(restarted.active()[0].draining, "owner-exited");
+  restarted.operate(undefined, held.name, held.id, "release", solo.holder);
+  assert.deepEqual(restarted.active(), []);
+});
+
+test("a reviewer receives a diagnostic when a paired Claude lease blocks admission", (t) => {
+  const { request, requestLease, release } = fixture(t);
+  const [claude] = requestLease(request("a", "exclusive")).response as WorkLease[];
+  const owner = { holder: "reviewer" as const, feature: "a" };
+  const registration = processLeaseOwner(owner);
+  t.after(() => registration.close());
+  const reviewer = { ...request("a"), ...owner, generation: registration.generation };
+  assert.throws(() => requestLease(reviewer, true), /paired Claude session is blocking/);
+  release(claude);
+  const [shared] = requestLease(request("a")).response as WorkLease[];
+  const timed = requestLease(request("b", "exclusive"), true);
+  assert.throws(() => requestLease(reviewer, true), /paired Claude session is blocking/);
+  timed.cancel();
+  release(shared);
+  assert.equal((requestLease(reviewer).response[0] as WorkLease).holder, "reviewer");
 });
 
 test("cancelled waiters leave the queue and stale releases cannot clear a replacement", (t) => {

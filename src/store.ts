@@ -153,6 +153,20 @@ export class StateStore {
     }
   }
 
+  soloWorkLeases(): StoredWorkLease[] {
+    return this.state.soloWorkLeases ?? [];
+  }
+
+  setSoloWorkLeases(leases: StoredWorkLease[]): void {
+    const previous = this.state.soloWorkLeases;
+    this.state.soloWorkLeases = leases.length ? leases : undefined;
+    try { this.save(); }
+    catch (error) {
+      this.state.soloWorkLeases = previous;
+      throw error;
+    }
+  }
+
   newPendingId(): string {
     return randomUUID();
   }

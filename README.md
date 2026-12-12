@@ -330,12 +330,13 @@ including queued feedback, user pauses, and broker restarts.
 
 ### Coordinate timing-sensitive work
 
-Use the same name for all participating pairs. CPU-heavy jobs take shared
+Use the same name for all participating workloads. CPU-heavy jobs take shared
 leases and timed jobs take exclusive leases. A waiting exclusive blocks later
 shared requests. Names are case-insensitive and local to the broker.
 
 ```text
 just lock run machine-load --feature api-retry --mode exclusive --ttl 20 --wait -- node benchmark.mjs
+just lock run machine-load --holder solo:index-worker --wait -- node verify.mjs
 just lock acquire machine-load --feature search-index --mode shared --wait
 just lock status
 just pairs
@@ -346,13 +347,23 @@ In a paired Claude session, run `node` with
 `REVIEW_BRIDGE_HOME/scripts/reviewer.mjs` and the arguments starting at `lock`.
 This runs the workload from the application directory and infers `--feature`.
 Use foreground commands that manage their own container or detached work.
+For unpaired commands, run the same launcher from the application directory
+with `--holder solo:<name>`. Solo runs default to shared mode.
+
+An approved reviewer recipe can request a shared lease with
+`bridgeWorkLease: { feature, name, ttlMinutes? }`. Use the exact paired feature
+and agreed lease name. The recipe waits up to 30 seconds. Release a blocking
+Claude workload lease before asking its paired reviewer to run the recipe.
+An interrupted Compose recipe can keep its lease for cleanup until an operator
+confirms the container workload stopped.
 
 TTL starts at grant and defaults to 30 minutes (range 1–1440). A manual grant
 ends at expiry or Claude launcher exit. Finish the work before releasing it.
 `lock run` stops the foreground workload on lease loss and holds the lock
 through cleanup. If `cleanup-required` persists, verify the workload stopped
 before releasing its ID. Restart restores unexpired grants and cleanup holds.
-`just watch` reports restored leases. Waiting clients rejoin the queue.
+`just watch` reports restored pair leases. Solo holds appear in `just lock status`
+and can be released with their original `--holder` and lease ID after cleanup.
 
 The initial prompt's first meaningful line appears as the report subject, and
 Codex responses are included by default. Add `--full` to include the complete

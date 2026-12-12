@@ -75,7 +75,8 @@ export type StandbyReason = "user-requested" | "usage-limit" | "capture-gap" | "
 export interface WorkLease {
   id: string;
   name: string;
-  feature: string;
+  feature?: string;
+  holder?: "reviewer" | `solo:${string}`;
   mode: "exclusive" | "shared";
   grantedAt: string;
   expiresAt: string;
@@ -205,6 +206,7 @@ export interface FeaturePair {
 export interface BridgeState {
   version: 1;
   pairs: Record<string, FeaturePair>;
+  soloWorkLeases?: StoredWorkLease[];
 }
 
 export interface EndpointFile {

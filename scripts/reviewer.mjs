@@ -21,7 +21,7 @@ const startupLockPath = path.join(runtimeDirectory, "startup.lock");
 const optionNames = new Set([
   "project-root", "project-name", "destination", "template-repository", "feature",
   "profile", "prompt", "session", "ref", "terminal", "worktree", "until", "interim", "delivery",
-  "mode", "ttl", "lease-id", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"
+  "mode", "ttl", "lease-id", "holder", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"
 ]);
 const booleanNames = new Set(["skip-playwright", "device-auth", "resume", "last", "full", "with-worktree", "wt", "json", "auto-delivery", "wait"]);
 
@@ -68,7 +68,7 @@ export function validateCommandArguments(command, options, passthrough) {
     ensure: [], pairs: [], doctor: ["feature"], stop: [], update: ["ref"], report: ["feature", "full"],
     watch: ["feature", "json", "until"],
     "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
-    lock: ["feature", "mode", "ttl", "lease-id", "wait", "json"]
+    lock: ["feature", "holder", "mode", "ttl", "lease-id", "wait", "json"]
   };
   if (!Object.hasOwn(allowed, command)) throw new Error(`Unknown command: ${command}`);
   for (const name of Object.keys(options)) {
@@ -617,23 +617,8 @@ function formatLease(lease, now = Date.now()) {
   const age = Math.max(0, Math.floor((now - Date.parse(lease.grantedAt)) / 1000));
   const remaining = Math.max(0, Math.ceil((Date.parse(lease.expiresAt) - now) / 1000));
   const ttl = (Date.parse(lease.expiresAt) - Date.parse(lease.grantedAt)) / 60_000;
-  return `${lease.name} ${lease.feature} ${lease.mode} age=${age}s ttl=${ttl}m remaining=${remaining}s id=${lease.id}${lease.draining ? ` cleanup-required=${lease.draining}` : ""}`;
-}
-
-function transientBrokerError(error) {
-  return error instanceof TypeError || ["TimeoutError", "SyntaxError"].includes(error.name) ||
-    error.code === "ENOENT" || [401, 503].includes(error.status);
-}
-
-async function acquireWorkLease(body, signal) {
-  for (;;) {
-    const requestSignal = body.wait ? signal : AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
-    try { return await bridgeRequest("/lock/acquire", body, requestSignal); }
-    catch (error) {
-      if (!body.wait || signal.aborted || !transientBrokerError(error)) throw error;
-      await delay(500, undefined, { signal });
-    }
-  }
+  const owner = lease.feature ? [lease.feature, lease.holder].filter(Boolean).join("/") : lease.holder;
+  return `${lease.name} ${owner} ${lease.mode} age=${age}s ttl=${ttl}m remaining=${remaining}s id=${lease.id}${lease.draining ? ` cleanup-required=${lease.draining}` : ""}`;
 }
 
 function watchLeaseOwner(feature, generation) {
@@ -647,82 +632,17 @@ function watchLeaseOwner(feature, generation) {
   }
 }
 
-async function waitForLeaseLoss(lease, binding, generation, signal) {
-  while (!signal.aborted) {
-    if (Date.now() >= Date.parse(lease.expiresAt)) return "Work lease expired.";
-    if (!watchLeaseOwner(lease.feature, generation)) return "Work lease owner exited.";
-    try {
-      await bridgeRequest("/lock/check", binding, AbortSignal.any([signal, AbortSignal.timeout(1_000)]));
-    } catch (error) {
-      if (signal.aborted) return;
-      if (!transientBrokerError(error)) return error.message;
-      // An unavailable broker keeps the persisted grant. The local deadline still applies.
-    }
-    try { await delay(250, undefined, { signal }); }
-    catch (error) { if (!signal.aborted) throw error; }
-  }
-}
-
-function processGroupAlive(pid, signal = process.kill) {
-  try { signal(-pid, 0); return true; }
-  catch (error) {
-    if (error.code === "ESRCH") return false;
-    // macOS may return EPERM while the last member is exiting. Keep the hold
-    // until the group actually disappears, including when permission is denied.
-    if (error.code === "EPERM") return true;
-    throw error;
-  }
-}
-
-export async function stopLeaseProcessGroup(pid, signal = process.kill, pause = delay) {
-  let signalled = false;
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (!signalled) {
-      try {
-        signal(-pid, "SIGKILL");
-        signalled = true;
-      } catch (error) {
-        if (error.code === "ESRCH") return;
-        if (error.code !== "EPERM") throw error;
-      }
-    }
-    if (!processGroupAlive(pid, signal)) return;
-    await pause(100);
-  }
-  throw new Error("Could not confirm that the workload process group stopped.");
-}
-
-async function stopLeaseCommand(child) {
-  if (!child.pid) return;
-  if (process.platform === "win32") {
-    const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
-    const result = spawnSync(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
-    if (result.error || result.status !== 0) throw new Error("Could not confirm that the Windows workload tree stopped.");
-    return;
-  }
-  await stopLeaseProcessGroup(child.pid);
-}
-
-async function releaseWorkLease(binding) {
-  for (let attempt = 0; ; attempt += 1) {
-    try { return await bridgeRequest("/lock/release", binding, AbortSignal.timeout(1_000)); }
-    catch (error) {
-      if (error.status === 404) return;
-      if (attempt >= 9 || !transientBrokerError(error)) throw error;
-      await delay(500);
-    }
-  }
-}
-
-async function runWithLease(lease, generation, command, signal) {
-  const binding = { feature: lease.feature, name: lease.name, id: lease.id };
+async function runWithLease(lease, generation, command, signal, processOwner) {
+  const { leaseBinding, processGroupAlive, releaseWorkLease, stopLeaseCommand, waitForLeaseLoss } = await import("../dist/work-lease-client.js");
+  const binding = leaseBinding(lease);
+  const ownerAlive = processOwner ?? (() => watchLeaseOwner(lease.feature, generation));
   const monitor = new AbortController();
   let canRelease = true;
   try {
     const invocation = externalInvocation(command[0], command.slice(1));
     await bridgeRequest("/lock/arm", binding, AbortSignal.any([signal, AbortSignal.timeout(2_000)]));
     signal.throwIfAborted();
-    if (Date.now() >= Date.parse(lease.expiresAt) || !watchLeaseOwner(lease.feature, generation)) {
+    if (Date.now() >= Date.parse(lease.expiresAt) || !ownerAlive()) {
       throw new Error("The workload could not start within its lease.");
     }
     const child = spawn(invocation.command, invocation.args, {
@@ -734,7 +654,7 @@ async function runWithLease(lease, generation, command, signal) {
       child.once("exit", (status, childSignal) => resolve({ status, childSignal }));
     });
     const observed = AbortSignal.any([signal, monitor.signal]);
-    const loss = waitForLeaseLoss(lease, binding, generation, observed)
+    const loss = waitForLeaseLoss(lease, ownerAlive, observed)
       .then((reason) => ({ reason: reason ?? "Workload interrupted." }), (error) => ({ reason: error.message }));
     const outcome = await Promise.race([exited, loss]);
     if (outcome.reason || (child.pid && process.platform !== "win32" && processGroupAlive(child.pid))) {
@@ -746,7 +666,7 @@ async function runWithLease(lease, generation, command, signal) {
     if (outcome.reason) throw new Error(outcome.reason);
     signal.throwIfAborted();
     if (Date.now() >= Date.parse(lease.expiresAt)) throw new Error("Workload finished after its lease expired.");
-    if (!watchLeaseOwner(lease.feature, generation)) throw new Error("Work lease owner exited.");
+    if (!ownerAlive()) throw new Error("Work lease owner exited.");
     if (outcome.childSignal) throw new Error(`Workload stopped by ${outcome.childSignal}.`);
     process.exitCode = outcome.status ?? 1;
   } finally {
@@ -761,8 +681,8 @@ async function lock(options, positionals, command) {
   const flags = {
     status: ["json"],
     acquire: ["feature", "mode", "ttl", "wait", "json"],
-    run: ["feature", "mode", "ttl", "wait"],
-    release: ["feature", "lease-id"]
+    run: ["feature", "holder", "mode", "ttl", "wait"],
+    release: ["feature", "holder", "lease-id"]
   };
   if (!Object.hasOwn(flags, action) || positionals.length !== (action === "status" ? 1 : 2) ||
       (action === "run") !== Boolean(command.length)) {
@@ -777,40 +697,55 @@ async function lock(options, positionals, command) {
     else console.log(result.leases.map((lease) => formatLease(lease)).join("\n") || "No held leases.");
     return;
   }
-  const feature = options.feature ?? process.env.REVIEW_BRIDGE_FEATURE;
-  if (!feature) throw new Error("--feature is required outside a paired Claude session.");
+  const holder = options.holder?.toLowerCase();
+  if (holder !== undefined && !/^solo:[a-z0-9][a-z0-9._-]{0,63}$/.test(holder)) {
+    throw new Error("--holder expects solo:<name> (1–64 letters, digits, dots, underscores or hyphens).");
+  }
+  if (holder && options.feature) throw new Error("Use either --feature or --holder.");
+  const feature = holder ? undefined : options.feature ?? process.env.REVIEW_BRIDGE_FEATURE;
+  if (!feature && !holder) throw new Error("--feature is required outside a paired Claude session. For an independent command, use --holder solo:<name>.");
   if (action === "release") {
-    const released = await bridgeRequest("/lock/release", { feature, name, id: requireOption(options, "lease-id") }, AbortSignal.timeout(2_000));
-    console.log(`Released ${released.name} for ${released.feature} (${released.id}).`);
+    const released = await bridgeRequest("/lock/release", { feature, holder, name, id: requireOption(options, "lease-id") }, AbortSignal.timeout(2_000));
+    console.log(`Released ${released.name} for ${released.feature ?? released.holder} (${released.id}).`);
     return;
   }
-  const mode = requireOption(options, "mode");
+  const mode = holder ? options.mode ?? "shared" : requireOption(options, "mode");
   const minutes = options.ttl === undefined ? undefined : Number(options.ttl);
   if (minutes !== undefined && (!/^\d+$/.test(options.ttl) || !Number.isSafeInteger(minutes))) {
     throw new Error("--ttl must be a whole number of minutes.");
   }
-  const launchFile = path.join(sessionLockPath(feature, "claude"), "owner.json");
-  const inheritedFeature = process.env.REVIEW_BRIDGE_FEATURE;
-  const sameLaunch = inheritedFeature && sessionLockPath(inheritedFeature, "claude") === sessionLockPath(feature, "claude");
-  let generation = sameLaunch ? process.env.REVIEW_BRIDGE_LAUNCH_GENERATION : undefined;
-  if (!generation) {
-    try { generation = readJson(launchFile).generation; }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
+  const { acquireWorkLease } = await import("../dist/work-lease-client.js");
+  let generation, registration, processOwner;
+  if (holder) {
+    const { processLeaseOwner, liveProcessLeaseOwner } = await import("../dist/process-lease-owner.js");
+    registration = processLeaseOwner({ holder });
+    generation = registration.generation;
+    processOwner = () => liveProcessLeaseOwner({ holder, generation });
+  } else {
+    const launchFile = path.join(sessionLockPath(feature, "claude"), "owner.json");
+    const inheritedFeature = process.env.REVIEW_BRIDGE_FEATURE;
+    const sameLaunch = inheritedFeature && sessionLockPath(inheritedFeature, "claude") === sessionLockPath(feature, "claude");
+    generation = sameLaunch ? process.env.REVIEW_BRIDGE_LAUNCH_GENERATION : undefined;
+    if (!generation) {
+      try { generation = readJson(launchFile).generation; }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+    if (!generation) throw new Error("Relaunch paired Claude before acquiring a work lease.");
   }
-  if (!generation) throw new Error("Relaunch paired Claude before acquiring a work lease.");
   const interrupt = new AbortController();
   const abort = () => interrupt.abort(new Error("Work lease command interrupted."));
   process.once("SIGINT", abort);
   process.once("SIGTERM", abort);
   try {
     const lease = await acquireWorkLease({
-      feature, name, generation, requestId: randomUUID(), mode, minutes, wait: options.wait === true
+      feature, holder, name, generation, requestId: randomUUID(), mode, minutes, wait: options.wait === true
     }, interrupt.signal);
-    if (action === "run") await runWithLease(lease, generation, command, interrupt.signal);
+    if (action === "run") await runWithLease(lease, generation, command, interrupt.signal, processOwner);
     else console.log(options.json ? JSON.stringify(lease) : formatLease(lease));
   } finally {
     process.off("SIGINT", abort);
     process.off("SIGTERM", abort);
+    registration?.close();
   }
 }
 
@@ -1453,7 +1388,7 @@ function usage() {
   console.log("Terminals: create/setup/start-pair --terminal <auto|herdr|print> (herder is an alias); terminal [auto|herdr|print] shows or saves the instance default. Herdr uses hc on PATH.");
   console.log("Diagnostics: doctor [--feature <name>] checks local setup, broker health, and optional pair status.");
   console.log("Pair monitoring: watch --feature <name> [--json] [--until <match,...>]; review-options --feature <name> [--interim <skip|review>] [--delivery next-prompt] [--idle-minutes <minutes>] [--interim-stall-skips <count>] [--interim-stall-minutes <minutes>]");
-  console.log("Work leases: lock acquire|run <name> --feature <name> --mode shared|exclusive [--ttl <minutes>] [--wait]; lock release <name> --feature <name> --lease-id <id>; lock status [--json]");
+  console.log("Work leases: lock acquire|run <name> --feature <name> --mode shared|exclusive [--ttl <minutes>] [--wait]; lock run <name> --holder solo:<name> [--mode shared|exclusive] [--ttl <minutes>] [--wait] -- <command>; lock release <name> --feature <name>|--holder solo:<name> --lease-id <id>; lock status [--json]");
   console.log("Automatic queued revisions (preview): start-pair --feature <name> --auto-delivery.");
   console.log(`Usage: reviewer <command> [options] [-- tool arguments]\n\nCommands:\n  create          Clone and initialize an isolated reviewer\n  setup           Install, test, bind, and scan this reviewer\n  login           Authenticate its isolated Codex home\n  policy          Create or refresh the private review policy\n  tools           Detect and curate private application review tools\n  default-mode    Set the mode inherited by new workstreams\n  notifications   Enable or disable desktop notifications\n  start-pair      Open paired Claude and Codex terminals [--worktree <name>]\n  start-coder     Run the paired Claude session\n  start-reviewer  Run the paired or standalone Codex session\n  ensure          Ensure the background bridge is running\n  pairs           List feature pairs and reviewer connection states\n  report          Print the live checkpoint report [--full]\n  stop            Gracefully stop the background bridge\n  update          Fast-forward and reconfigure this reviewer`);
 }
