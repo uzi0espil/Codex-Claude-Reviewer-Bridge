@@ -32,7 +32,9 @@ import { CodexThreadBusyError, isCodexThreadBusyError } from "./codex-turn-polic
 import { captureClaudeMessage, createPulledReview, pullQueueError, pullReviewError } from "./pulled-message.js";
 import { SessionReportLedger } from "./session-report.js";
 import { readDesktopNotificationsEnabled, readInstanceDefaultMode } from "./instance-config.js";
-import { checkpointDeferralError, normalizeBackgroundTasks } from "./interim-review.js";
+import {
+  checkpointDeferralError, interimSkipNotice, interimStallTransition, normalizeBackgroundTasks, recordInterimSkip
+} from "./interim-review.js";
 import { AttentionEventKind, sendDesktopNotification } from "./desktop-notifications.js";
 import { samePath, validateManagedWorktree } from "./worktree.js";
 import { ContextJournal } from "./context-journal.js";
@@ -760,6 +762,7 @@ function publicPair(pair: FeaturePair): Record<string, unknown> {
   return {
     ...pair,
     events: undefined,
+    interimSkips: publicInterimSkips(pair),
     idleWait: pair.idleMinutes === 0 ? undefined : pair.idleWait,
     workLeases: undefined,
     leases: leases.active(pair),
@@ -873,6 +876,12 @@ function routeLease(route: string, res: ServerResponse, body: any): void {
   }
 }
 
+function publicInterimSkips(pair: FeaturePair) {
+  if (!pair.interimSkips) return;
+  const { count, since, tasks, stalledAt } = pair.interimSkips;
+  return { count, since, tasks, stalledAt };
+}
+
 function currentAutoOutcome(pair: FeaturePair): "pass" | "needs_user" | undefined {
   const latest = pair.events?.findLast((event) => event.type === "review-finished");
   if (pair.mode !== "auto" || (pair.activity ?? "active") !== "active") return;
@@ -890,6 +899,7 @@ function watchPair(pair: FeaturePair, res: ServerResponse, after: number | undef
         status: pair.status, checkpointId: pair.pending?.id, standbyReason: pair.standby?.reason,
         nextRetryAt: pair.standby?.nextRetryAt, feedbackQueued: Boolean(pair.queuedClaudeContext || pair.explicitClaudeMessage),
         idleWait: pair.idleMinutes === 0 ? undefined : pair.idleWait,
+        interimSkips: publicInterimSkips(pair),
         autoOutcome: currentAutoOutcome(pair),
         leases: leases.active(pair) } };
     }
@@ -962,10 +972,17 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
         (!Number.isSafeInteger(body.idleMinutes) || body.idleMinutes < 0 || body.idleMinutes > maxIdleMinutes)) {
       return send(res, 400, { error: `idleMinutes must be an integer from 0 to ${maxIdleMinutes}.` });
     }
+    for (const [option, maximum] of [["interimStallSkips", 100], ["interimStallMinutes", maxIdleMinutes]] as const) {
+      if (body[option] !== undefined &&
+          (!Number.isSafeInteger(body[option]) || body[option] < 0 || body[option] > maximum)) {
+        return send(res, 400, { error: `${option} must be an integer from 0 to ${maximum}.` });
+      }
+    }
     if ((body.skipInterimReviews !== undefined && typeof body.skipInterimReviews !== "boolean") ||
         (body.delivery !== undefined && body.delivery !== "next-prompt") ||
-        (body.skipInterimReviews === undefined && body.delivery === undefined && body.idleMinutes === undefined)) {
-      return send(res, 400, { error: "Set skipInterimReviews, delivery, or idleMinutes." });
+        (body.skipInterimReviews === undefined && body.delivery === undefined && body.idleMinutes === undefined &&
+          body.interimStallSkips === undefined && body.interimStallMinutes === undefined)) {
+      return send(res, 400, { error: "Set skipInterimReviews, delivery, idleMinutes, interimStallSkips, or interimStallMinutes." });
     }
     if (body.delivery === "next-prompt") {
       store.update(pair.feature, (value) => { value.claudeChannel = undefined; });
@@ -974,6 +991,8 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
     return send(res, 200, publicPair(store.update(pair.feature, (value) => {
       if (body.skipInterimReviews !== undefined) value.skipInterimReviews = body.skipInterimReviews;
       if (body.idleMinutes !== undefined) value.idleMinutes = body.idleMinutes;
+      if (body.interimStallSkips !== undefined) value.interimStallSkips = body.interimStallSkips;
+      if (body.interimStallMinutes !== undefined) value.interimStallMinutes = body.interimStallMinutes;
       if (body.delivery === "next-prompt") {
         value.claudeChannelAttempt = undefined;
         value.queuedClaudeRevisionSessionId = undefined;
@@ -1359,6 +1378,9 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
     const explicit = input.prompt && !reviewsSuspended(current) && current.mode !== "off"
       ? current.explicitClaudeMessage : undefined;
     const queued = !current.claudeChannelAttempt ? current.queuedClaudeContext : undefined;
+    const skip = current.interimSkips;
+    const skipNotice = input.prompt && skip?.noticePending && skip.sessionId === input.session_id
+      ? interimSkipNotice(skip.tasks) : undefined;
     const context = [queued, explicit ? [
       `User-requested explicit publication (${explicit.publishedAt}; message ${explicit.id}).`,
       "This message was explicitly queued by the user. Newer handoffs may have occurred; assess it against the latest work and recognize anything already resolved.",
@@ -1369,16 +1391,17 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
       type: "feedback-delivered", checkpointId: current.queuedClaudeCheckpointId, delivery: "next-prompt"
     });
     if (explicit) delivered.push({ type: "feedback-delivered", messageId: explicit.id, delivery: "next-prompt" });
-    if (context) store.update(pair.feature, (value) => {
+    if (context || skipNotice) store.update(pair.feature, (value) => {
       if (queued) {
         value.queuedClaudeContext = undefined;
         value.queuedClaudeCheckpointId = undefined;
       }
       if (explicit) value.explicitClaudeMessage = undefined;
+      if (skipNotice && skip) value.interimSkips = { ...skip, noticePending: false };
       // Delivery can coincide with a newer held checkpoint. Preserve its status.
-      if (!value.pending) value.status = value.mode === "manual" ? "waiting-claude" : "idle";
+      if (context && !value.pending) value.status = value.mode === "manual" ? "waiting-claude" : "idle";
     }, ...delivered);
-    return send(res, 200, { additionalContext: context, sessionTitle: pair.displayName });
+    return send(res, 200, { additionalContext: context, interimSkipNotice: skipNotice, sessionTitle: pair.displayName });
   }
   if (req.url === "/hook/session" && req.method === "POST") {
     const input = body.input as ClaudeHookInput;
@@ -1465,8 +1488,10 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
       }
       const events: PairTransition[] = [{ type: "interim-skipped" }];
       if (superseded) events.unshift({ type: "checkpoint-superseded", checkpointId: superseded.id });
+      const interimSkips = recordInterimSkip(pair, input.session_id, backgroundTasks, new Date().toISOString());
       store.update(pair.feature, (value) => {
         recordClaudeSession(value, input.session_id, true);
+        value.interimSkips = interimSkips;
         value.status = "waiting-claude";
         value.pending = undefined;
         value.queuedClaudeContext = undefined;
@@ -1477,7 +1502,7 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
       if (superseded?.codexTurnId && !superseded.codexResponse && pair.codexThreadId) {
         void interruptReview(pair.codexThreadId, superseded.codexTurnId);
       }
-      return send(res, 200, { kind: "allow" });
+      return send(res, 200, { kind: "allow", systemMessage: interimSkipNotice(interimSkips.tasks) });
     }
     const pendingId = store.newPendingId();
     const checkpoint = createCheckpoint(
@@ -1567,11 +1592,11 @@ export async function main(testClient?: AppServerClient): Promise<void> {
     const now = Date.now();
     for (const pair of store.all()) {
       const event = idleTransition(pair, now);
-      if (!event) continue;
+      if (!event && !interimStallTransition(pair, now)) continue;
       try {
         store.update(pair.feature, (value) => {
-          value.idleWait = { ...value.idleWait!, reportedAt: new Date(now).toISOString() };
-        }, event);
+          if (event && value.idleWait) value.idleWait = { ...value.idleWait, reportedAt: new Date(now).toISOString() };
+        }, ...(event ? [event] : []));
       } catch (error) {
         log(`Could not record idle wait for ${pair.feature}: ${String(error)}`);
       }

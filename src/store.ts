@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { BridgeState, DefaultBridgeMode, FeaturePair, PairTransition, StoredWorkLease } from "./types.js";
 import { featureKey, runtimeDirectory, statePath } from "./paths.js";
 import { updateIdleWait } from "./pair-idle.js";
+import { interimStallTransition } from "./interim-review.js";
 
 const emptyState = (): BridgeState => ({ version: 1, pairs: {} });
 
@@ -97,6 +98,15 @@ export class StateStore {
     }
     pair.updatedAt = new Date().toISOString();
     updateIdleWait(pair, events, pair.updatedAt);
+    if (pair.mode !== "auto" || !pair.skipInterimReviews || pair.pending ||
+        (pair.activity ?? "active") !== "active" || pair.interimSkips?.sessionId !== pair.claudeSessionId) {
+      pair.interimSkips = undefined;
+    }
+    const interimStall = interimStallTransition(pair, Date.parse(pair.updatedAt));
+    if (interimStall && pair.interimSkips) {
+      pair.interimSkips = { ...pair.interimSkips, stalledAt: pair.updatedAt };
+      events.push(interimStall);
+    }
     if (pair.pending && pair.pending.id !== previousCheckpoint) {
       events.push({ type: "checkpoint-created", checkpointId: pair.pending.id });
     }
@@ -134,11 +144,11 @@ export class StateStore {
   }
 
   setWorkLeases(pair: FeaturePair, leases: StoredWorkLease[], event: PairTransition): void {
-    const { workLeases, events, updatedAt, idleWait } = pair;
+    const { workLeases, events, updatedAt, idleWait, interimSkips } = pair;
     try {
       this.update(pair.feature, (value) => { value.workLeases = leases; }, event);
     } catch (error) {
-      Object.assign(pair, { workLeases, events, updatedAt, idleWait });
+      Object.assign(pair, { workLeases, events, updatedAt, idleWait, interimSkips });
       throw error;
     }
   }

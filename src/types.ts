@@ -42,6 +42,12 @@ export interface ClaudeBackgroundTask {
   name?: string;
 }
 
+export interface InterimSkipSummary {
+  count: number;
+  since: string;
+  tasks: string[];
+}
+
 export interface CapturedClaudeMessage {
   id: string;
   claudeSessionId: string;
@@ -83,7 +89,7 @@ export interface StoredWorkLease extends WorkLease {
 }
 
 export interface PairTransition {
-  type: "broker-restarted" | "checkpoint-created" | "checkpoint-superseded" | "interim-skipped" | "pair-idle"
+  type: "broker-restarted" | "checkpoint-created" | "checkpoint-superseded" | "interim-skipped" | "interim-stalled" | "pair-idle"
     | "review-started" | "review-finished" | "paused" | "published" | "cancelled"
     | "feedback-queued" | "feedback-dispatch-claimed" | "feedback-delivered" | "standby-entered" | "standby-left" | "standby-retry-scheduled"
     | "lease-granted" | "lease-released" | "lease-expired" | "lease-owner-exited" | "lease-restored" | "lease-draining" | "lease-armed";
@@ -96,6 +102,7 @@ export interface PairTransition {
   delivery?: "next-prompt" | "stop-hook" | "claude-channel";
   nextRetryAt?: string;
   idleSince?: string;
+  interimSkips?: InterimSkipSummary;
 }
 
 export interface PairEvent extends PairTransition {
@@ -128,6 +135,9 @@ export interface FeaturePair {
   events?: PairEvent[];
   workLeases?: StoredWorkLease[];
   skipInterimReviews?: boolean;
+  interimStallSkips?: number;
+  interimStallMinutes?: number;
+  interimSkips?: InterimSkipSummary & { sessionId: string; noticePending: boolean; stalledAt?: string };
   idleMinutes?: number;
   idleWait?: {
     since: string;
