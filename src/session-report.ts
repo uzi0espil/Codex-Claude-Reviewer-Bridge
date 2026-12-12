@@ -27,6 +27,7 @@ export interface SessionCheckpointReport {
   codexTurnId?: string;
   codexResponse?: string;
   decision?: AutoReviewDecision;
+  openItems?: string[];
   autoRound?: number;
   delivery?: "stop-hook" | "next-prompt";
   createdAt: string;
@@ -72,6 +73,7 @@ function formatEntry(entry: SessionCheckpointReport, full: boolean): string[] {
     `- Source: ${entry.source}`,
     entry.codexTurnId ? `- Codex turn: ${entry.codexTurnId}` : undefined,
     entry.decision ? `- Decision: ${entry.decision}` : undefined,
+    ...(entry.openItems?.length ? ["- Open items", ...entry.openItems.map((item) => `  - ${item}`)] : []),
     entry.autoRound ? `- Unattended round: ${entry.autoRound}` : undefined,
     entry.delivery ? `- Delivery: ${entry.delivery}` : undefined,
     `- Created: ${entry.createdAt}`,

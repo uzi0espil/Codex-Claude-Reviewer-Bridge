@@ -72,6 +72,10 @@ outcomes:
 - `revise` returns actionable findings to Claude;
 - `needs_user` pauses for a decision or unavailable required validation.
 
+The reviewer records unfinished work in `openItems` for every automatic
+decision. The broker accepts `pass` only with an empty list. Open items appear
+in `just report` alongside the decision.
+
 ```mermaid
 sequenceDiagram
     actor U as You

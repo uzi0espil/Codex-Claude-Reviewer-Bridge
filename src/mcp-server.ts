@@ -5,6 +5,7 @@ import { bridgeRequest } from "./bridge-client.js";
 import { writePolicyFile } from "./policy-store.js";
 import { bridgeVersion } from "./version.js";
 import { autoRoundLimitError } from "./mode-policy.js";
+import { openItemsSchema } from "./auto-review.js";
 
 const server = new McpServer({ name: "claude-codex-review-bridge", version: bridgeVersion });
 
@@ -51,17 +52,19 @@ server.registerTool("review_bridge_pull_queue", {
 }, async ({ feature }) => result(await bridgeRequest("/pull-queue", { feature })));
 
 server.registerTool("review_bridge_record_auto_decision", {
-  description: "Record the control decision for the exact automatic review checkpoint. pass_continue requires a concrete next action already authorized by the user. This does not itself release Claude or modify project files. Call exactly once near the end of an injected auto-review turn, then return a normal Markdown response.",
+  description: "Record one accepted control decision for the exact automatic review checkpoint. List unfinished items in the user's authorized workflow. pass requires an empty list; pass_continue requires a concrete next action already authorized by the user. If a call is rejected, correct the inputs or decision and retry before returning Markdown.",
   inputSchema: z.object({
     feature: z.string(),
     checkpointId: z.string(),
     decision: z.enum(["pass", "pass_continue", "revise", "needs_user"]),
+    openItems: openItemsSchema.describe("Unfinished items in the user's authorized workflow, including remaining required validation. Use [] when nothing remains."),
     continuation: z.string().max(2_000).optional()
   })
-}, async ({ feature, checkpointId, decision, continuation }) => result(await bridgeRequest("/auto-decision", {
+}, async ({ feature, checkpointId, decision, openItems, continuation }) => result(await bridgeRequest("/auto-decision", {
   feature,
   checkpointId,
   decision,
+  openItems,
   continuation
 })));
 

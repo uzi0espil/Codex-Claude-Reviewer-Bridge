@@ -1,4 +1,5 @@
 import { AutoReviewDecision, FeaturePair } from "./types.js";
+import { z } from "zod";
 
 export type AutoReviewResolution =
   | { kind: "pass"; reviewRounds: number; summary: string }
@@ -7,6 +8,9 @@ export type AutoReviewResolution =
   | { kind: "waiting-user"; response: string; reason: "needs-user" | "round-limit" | "missing-decision" | "missing-continuation" };
 
 export const maxAutoContinuationLength = 2_000;
+export const openItemsSchema = z.array(
+  z.string().trim().min(1).max(250).regex(/^[^\r\n]+$/)
+).max(10);
 
 function canDeliverUnattended(pair: FeaturePair): boolean {
   return pair.autoRoundLimit === null || pair.autoRound < pair.autoRoundLimit;
@@ -16,7 +20,8 @@ export function autoDecisionError(
   pair: FeaturePair,
   checkpointId: unknown,
   decision: unknown,
-  continuation?: unknown
+  continuation?: unknown,
+  openItems: readonly string[] = []
 ): string | undefined {
   if (pair.mode !== "auto") return "automatic decisions require bridge mode auto";
   if (pair.status !== "reviewing" || !pair.pending) return "there is no automatic review in progress";
@@ -30,6 +35,9 @@ export function autoDecisionError(
   if (pair.pending.autoDecision) return `automatic decision already recorded as ${pair.pending.autoDecision}`;
   if (pair.pending.interim && (decision === "pass" || decision === "pass_continue")) {
     return "an interim checkpoint with background work in flight cannot pass or continue";
+  }
+  if (decision === "pass" && openItems.length) {
+    return "pass requires the entire authorized workflow to be complete. Use pass_continue with the already-authorized next action, or needs_user.";
   }
   const nextAction = typeof continuation === "string" ? continuation.trim() : "";
   if (decision === "pass_continue" && !nextAction) {
