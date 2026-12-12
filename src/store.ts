@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { BridgeState, DefaultBridgeMode, FeaturePair, PairTransition, StoredWorkLease } from "./types.js";
 import { featureKey, runtimeDirectory, statePath } from "./paths.js";
+import { updateIdleWait } from "./pair-idle.js";
 
 const emptyState = (): BridgeState => ({ version: 1, pairs: {} });
 
@@ -95,6 +96,7 @@ export class StateStore {
       pair.claudeChannelAttempt = undefined;
     }
     pair.updatedAt = new Date().toISOString();
+    updateIdleWait(pair, events, pair.updatedAt);
     if (pair.pending && pair.pending.id !== previousCheckpoint) {
       events.push({ type: "checkpoint-created", checkpointId: pair.pending.id });
     }
@@ -132,11 +134,11 @@ export class StateStore {
   }
 
   setWorkLeases(pair: FeaturePair, leases: StoredWorkLease[], event: PairTransition): void {
-    const { workLeases, events, updatedAt } = pair;
+    const { workLeases, events, updatedAt, idleWait } = pair;
     try {
       this.update(pair.feature, (value) => { value.workLeases = leases; }, event);
     } catch (error) {
-      Object.assign(pair, { workLeases, events, updatedAt });
+      Object.assign(pair, { workLeases, events, updatedAt, idleWait });
       throw error;
     }
   }

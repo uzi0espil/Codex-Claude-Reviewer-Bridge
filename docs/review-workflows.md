@@ -198,6 +198,19 @@ work may therefore wait for the final Stop. Manual and usage-limit standby
 still follow their existing resume rules. Use `--interim review` to restore
 the default.
 
+When a Stop is skipped or the bridge delivers feedback directly to a held
+Stop, it expects another Claude handoff. If no progress is observed for ten
+minutes, the broker emits one `pair-idle` event and `just pairs` shows when the
+wait started. An idle alert signals missing progress and can also appear during
+a long-running turn. A new Claude prompt or checkpoint clears the wait.
+Standby, completed workflows, and checkpoints waiting for the user are excluded.
+Use `just review-options <feature> --idle-minutes <minutes>` to change the
+threshold or set it to `0` to disable alerts.
+
+`just watch <feature> --until pair-idle,needs_user,pass` exits on the first
+match. Use `--json` for scripts. These three matches also recognize the
+corresponding state in the initial snapshot.
+
 ### Automatic delivery of queued revisions
 
 Launch or reopen a pair with `just pair <feature> --auto-delivery` and confirm
