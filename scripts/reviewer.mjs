@@ -539,16 +539,18 @@ async function ensureBridge(terminal) {
     if (secondCheck) return secondCheck;
     const broker = path.join(reviewerRoot, "dist", "broker.js");
     if (!fs.existsSync(broker)) throw new Error(`Bridge has not been built. Run '${platformExample("setup")}' first.`);
-    fs.rmSync(endpointPath, { force: true });
+    let herdrRecovery;
     if (needsHerdrServer(terminal ?? loadConfig().defaultTerminal)) {
-      const { launchHerdrServer } = await import("./herdr.mjs");
+      const { herdrServerRecovery, launchHerdrServer } = await import("./herdr.mjs");
       const executable = resolveCommand("hc");
-      await launchHerdrServer({
+      const address = await launchHerdrServer({
         executable, appExecutable: herdrAppExecutable(executable), root: reviewerRoot,
         instanceId: loadConfig().instanceId,
         run: (command, args) => run(command, args, { cwd: reviewerRoot, capture: true, windowsHide: true })
       });
+      herdrRecovery = herdrServerRecovery(address);
     } else {
+      fs.rmSync(endpointPath, { force: true });
       const child = spawn(process.execPath, [broker], {
         cwd: reviewerRoot, detached: true, windowsHide: true, stdio: "ignore", env: process.env
       });
@@ -562,7 +564,7 @@ async function ensureBridge(terminal) {
     }
     const logPath = path.join(runtimeDirectory, "bridge.log");
     const detail = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8").split(/\r?\n/).slice(-20).join("\n") : "No bridge log was produced.";
-    throw new Error(`The review bridge did not start.\n${detail}`);
+    throw new Error(`The review bridge did not start.${herdrRecovery ? ` ${herdrRecovery}` : ""}\n${detail}`);
   } finally {
     fs.rmSync(startupLockPath, { recursive: true, force: true });
   }

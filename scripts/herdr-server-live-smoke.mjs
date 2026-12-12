@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { AppServerClient } from "../dist/app-server.js";
+import { herdrServerSpec } from "./herdr.mjs";
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const runtime = path.join(source, "runtime");
@@ -49,6 +50,20 @@ try {
     instanceId: path.basename(root), projectRoot: root, defaultTerminal: "herdr", desktopNotifications: false
   }));
   fs.writeFileSync(path.join(root, "config.toml"), 'approval_policy = "never"\n[features]\napps = false\nhooks = false\n[permissions.bridge-review]\nextends = ":read-only"\n');
+  const spec = herdrServerSpec({ executable: "hc", root, instanceId: path.basename(root) });
+  const shell = process.platform === "win32" ? ["powershell.exe", "-NoLogo", "-NoProfile"] : ["sh", "-i"];
+  const stale = JSON.parse(command("hc", [...spec.args.slice(0, spec.args.indexOf("--")), "--", ...shell])).address;
+  assert.ok(stale);
+  terminals.push(stale);
+  const blocked = spawnSync(process.execPath, ["scripts/reviewer.mjs", "ensure"], {
+    cwd: root, encoding: "utf8", windowsHide: true, timeout: 15_000
+  });
+  assert.equal(blocked.status, 1, blocked.stderr || blocked.error?.message);
+  assert.ok(blocked.stderr.includes(`hc kill ${stale}`) && blocked.stderr.includes(`hc rm ${stale}`), blocked.stderr);
+  assert.equal(JSON.parse(command("hc", ["get", stale, "--json"])).state, "live");
+  command("hc", ["kill", stale]);
+  await waitFor(() => JSON.parse(command("hc", ["get", stale, "--json"])).state, (state) => state === "finished");
+  command("hc", ["rm", stale]);
   const starter = launchStarter("lifetime-starter");
   endpoint = await waitFor(() => JSON.parse(fs.readFileSync(path.join(root, "runtime", "endpoint.json"))), (value) => Boolean(value.herdrTerminal));
   terminals.push(endpoint.herdrTerminal);
@@ -89,7 +104,7 @@ try {
   const current = JSON.parse(fs.readFileSync(path.join(root, "runtime", "endpoint.json")));
   assert.equal(current.pid, endpoint.pid);
   await clients[1].resumeThread(after[1].codexThreadId, root);
-  console.log(`PASS: broker PID ${endpoint.pid} and the second pair survived closing both starter terminals.`);
+  console.log(`PASS: startup identified the stale shell. After cleanup, broker PID ${endpoint.pid} and the second pair survived closing both starter terminals.`);
 } finally {
   for (const client of clients) client.close();
   if (endpoint) {
