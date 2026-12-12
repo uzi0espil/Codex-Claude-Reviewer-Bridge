@@ -18,6 +18,7 @@ import {
   autoDecisionError,
   buildAutoContinuation,
   buildAutoCycleStatus,
+  openItemsSchema,
   resolveAutoReview
 } from "./auto-review.js";
 import { startStreamedJsonResponse } from "./streamed-json-response.js";
@@ -1064,7 +1065,11 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
     if (!feature) return send(res, 400, { error: "feature required" });
     const existing = store.get(feature);
     if (!existing) return send(res, 404, { error: "unknown feature" });
-    const decisionError = autoDecisionError(existing, body.checkpointId, body.decision, body.continuation);
+    const openItems = openItemsSchema.safeParse(body.openItems);
+    if (!openItems.success) {
+      return send(res, 400, { error: "openItems must be an array of up to 10 nonempty single-line strings of at most 250 characters. Use [] if no work remains." });
+    }
+    const decisionError = autoDecisionError(existing, body.checkpointId, body.decision, body.continuation, openItems.data);
     if (decisionError) return send(res, 409, { error: decisionError });
     store.update(feature, (value) => {
       if (value.pending) {
@@ -1075,7 +1080,8 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
       }
     });
     sessionReports.update(feature, String(body.checkpointId), {
-      decision: body.decision as AutoReviewDecision
+      decision: body.decision as AutoReviewDecision,
+      openItems: openItems.data
     });
     return send(res, 200, {
       recorded: true,

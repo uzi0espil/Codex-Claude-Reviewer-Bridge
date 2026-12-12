@@ -256,7 +256,7 @@ test("interim review prompts expose bounded background work and allow findings o
   const prompt = buildReviewPrompt(current, current.pending.claudeMessage, current.pending);
   assert.equal(current.pending.interim, true);
   assert.match(prompt, /Background work still in flight/);
-  assert.match(prompt, /exactly one control tool/);
+  assert.match(prompt, /exactly one accepted decision or deferral/);
   assert.match(prompt, /review_bridge_defer_checkpoint/);
   assert.match(prompt, /Do not choose pass or pass_continue/);
   assert.match(autoDecisionError(current, current.pending.id, "pass") ?? "", /cannot pass or continue/i);

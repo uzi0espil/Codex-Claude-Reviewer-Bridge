@@ -148,7 +148,7 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   const injections = messages.filter((message) => message.method === "thread/inject_items");
   assert.ok(injections.some((message) => JSON.stringify(message).includes("chosen color")));
   assert.ok(injections.some((message) => JSON.stringify(message).includes("Latest blue handoff")));
-  await call("/auto-decision", { checkpointId: reviewing.pending.id, decision: "revise" });
+  await call("/auto-decision", { checkpointId: reviewing.pending.id, decision: "revise", openItems: [] });
   socket!.send(JSON.stringify({ method: "item/completed", params: { turnId: reviewing.pending.codexTurnId, item: { type: "agentMessage", text: "Fix the blue value." } } }));
   socket!.send(JSON.stringify({ method: "turn/completed", params: { threadId: "thread-test", turn: { id: reviewing.pending.codexTurnId, status: "completed" } } }));
   await waitFor(status, (value) => Boolean(value.queuedClaudeContext));
@@ -185,7 +185,7 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   // A late successful result from the interrupted review cannot publish.
   socket!.send(JSON.stringify({ method: "item/completed", params: { turnId: retrying.pending.codexTurnId, item: { type: "agentMessage", text: "Obsolete review" } } }));
   socket!.send(JSON.stringify({ method: "turn/completed", params: { threadId: "thread-test", turn: { id: retrying.pending.codexTurnId, status: "completed" } } }));
-  assert.equal((await call("/auto-decision", { checkpointId: retrying.pending.id, decision: "pass" })).status, 409);
+  assert.equal((await call("/auto-decision", { checkpointId: retrying.pending.id, decision: "pass", openItems: [] })).status, 409);
   assert.equal((await status()).queuedClaudeContext, undefined);
   await command("resume");
   const midTurn = await waitFor(status, (value) => Boolean(value.pending?.codexTurnId));
@@ -266,7 +266,15 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   await call("/mode", { mode: "auto", roundLimit: 3 });
   await command("resume");
   const recovered = await waitFor(status, (value) => Boolean(value.pending?.codexTurnId));
-  await call("/auto-decision", { checkpointId: recovered.pending.id, decision: "pass" });
+  const missingItems = await call("/auto-decision", { checkpointId: recovered.pending.id, decision: "pass" });
+  assert.equal(missingItems.status, 400);
+  const partialPass = await call("/auto-decision", {
+    checkpointId: recovered.pending.id, decision: "pass", openItems: ["Run the wider CI suite."]
+  });
+  assert.equal(partialPass.status, 409);
+  assert.match(partialPass.value.error, /pass_continue.*needs_user/);
+  assert.equal((await status()).pending.autoDecision, undefined);
+  await call("/auto-decision", { checkpointId: recovered.pending.id, decision: "pass", openItems: [] });
   finish(recovered.pending.codexTurnId, "Recovered pass.");
   await waitFor(status, (value) => value.status === "passed");
   const forced = await command("force_publish", { codexThreadId: "thread-test", feedback: "Explicit follow-up that must survive." });
@@ -284,13 +292,17 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   const newer = await waitFor(status, (value) => Boolean(value.pending?.codexTurnId));
   assert.equal(newer.explicitClaudeMessage.id, messageId);
   assert.equal((await call("/force-publish", { codexThreadId: "thread-test", feedback: "Bypass checkpoint" })).status, 409);
-  await call("/auto-decision", { checkpointId: newer.pending.id, decision: "pass_continue", continuation: "Perform the already-authorized next step." });
+  assert.equal((await call("/auto-decision", {
+    checkpointId: newer.pending.id, decision: "pass_continue", openItems: ["Run the wider CI suite."],
+    continuation: "Perform the already-authorized next step."
+  })).status, 200);
   finish(newer.pending.codexTurnId, "Clean; continue.");
   assert.equal((await newerStop).value.kind, "continue");
   const continued = await waitFor(status, (value) => !value.pending);
   assert.equal(continued.status, "waiting-claude");
   assert.equal(continued.autoRound, 1);
   assert.equal(continued.explicitClaudeMessage.id, messageId);
+  assert.match((await call("/report")).value.report, /Open items\r?\n  - Run the wider CI suite\./);
   await command("discard_message", { messageId });
   const afterContinue = await command("force_publish", { codexThreadId: "thread-test", feedback: "Explicit after continuation." });
   assert.equal(afterContinue.autoRound, 1);
@@ -319,7 +331,7 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   await hook("prompt", {});
   assert.equal((await status()).explicitClaudeMessage.id, retainedId);
   assert.equal((await status()).status, "reviewing");
-  await call("/auto-decision", { checkpointId: resumed.pending.id, decision: "revise" });
+  await call("/auto-decision", { checkpointId: resumed.pending.id, decision: "revise", openItems: [] });
   finish(resumed.pending.codexTurnId, "Automatic correction also queued.");
   await waitFor(status, (value) => Boolean(value.queuedClaudeContext));
   const combined = await hook("prompt", { prompt: "Apply both messages." });
@@ -358,7 +370,7 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   for (const message of ["First skipped handoff", "Second skipped handoff"]) {
     assert.ok(messages.some((rpc) => rpc.method === "thread/inject_items" && JSON.stringify(rpc).includes(message)));
   }
-  await call("/auto-decision", { checkpointId: finalReview.pending.id, decision: "needs_user" });
+  await call("/auto-decision", { checkpointId: finalReview.pending.id, decision: "needs_user", openItems: [] });
   finish(finalReview.pending.codexTurnId, "This review requires a user decision.");
   await waitFor(status, (value) => value.status === "waiting-user");
   const pausedEvents = (await call("/watch", { after: cursor })).value.events;
@@ -378,7 +390,7 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   assert.equal(restartEvents.at(-1).reason, "broker-restart");
   await command("resume");
   const afterRestart = await waitFor(status, (value) => Boolean(value.pending?.codexTurnId));
-  await call("/auto-decision", { checkpointId: afterRestart.pending.id, decision: "revise" });
+  await call("/auto-decision", { checkpointId: afterRestart.pending.id, decision: "revise", openItems: [] });
   finish(afterRestart.pending.codexTurnId, "Apply the final review.");
   await waitFor(status, (value) => Boolean(value.queuedClaudeContext));
   await hook("prompt", { prompt: "Apply that review." });
@@ -397,7 +409,7 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   await hook("stop", { last_assistant_message: "Channel receipt fixture" });
   await command("resume");
   const receiptReview = await waitFor(status, (value) => Boolean(value.pending?.codexTurnId));
-  await call("/auto-decision", { checkpointId: receiptReview.pending.id, decision: "revise" });
+  await call("/auto-decision", { checkpointId: receiptReview.pending.id, decision: "revise", openItems: [] });
   finish(receiptReview.pending.codexTurnId, "Revision for receipt test.");
   await waitFor(status, (value) => Boolean(value.queuedClaudeContext));
   const receiptCursor = (await call("/watch")).value.cursor;
