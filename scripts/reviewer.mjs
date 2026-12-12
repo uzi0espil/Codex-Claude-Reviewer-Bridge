@@ -21,9 +21,11 @@ const startupLockPath = path.join(runtimeDirectory, "startup.lock");
 const optionNames = new Set([
   "project-root", "project-name", "destination", "template-repository", "feature",
   "profile", "prompt", "session", "ref", "terminal", "worktree", "until", "interim", "delivery",
-  "mode", "ttl", "lease-id", "holder", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"
+  "mode", "ttl", "lease-id", "holder", "idle-minutes", "interim-stall-skips", "interim-stall-minutes",
+  "browser-host", "browser-spki"
 ]);
-const booleanNames = new Set(["skip-playwright", "device-auth", "resume", "last", "full", "with-worktree", "wt", "json", "auto-delivery", "wait"]);
+const booleanNames = new Set(["skip-playwright", "device-auth", "resume", "last", "full", "with-worktree", "wt", "json", "auto-delivery", "wait", "clear-browser-options"]);
+const browserFlags = ["browser-host", "browser-spki", "clear-browser-options"];
 
 export function parseArguments(values) {
   const options = {};
@@ -62,9 +64,9 @@ export function validateCommandArguments(command, options, passthrough) {
     "default-mode": [],
     notifications: [],
     terminal: [],
-    "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery"],
+    "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery", ...browserFlags],
     "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
-    "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree"],
+    "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree", ...browserFlags],
     ensure: [], pairs: [], doctor: ["feature"], stop: [], update: ["ref"], report: ["feature", "full"],
     watch: ["feature", "json", "until"],
     "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
@@ -611,6 +613,7 @@ async function listPairs() {
   for (const pair of pairs) {
     const idle = formatInterimSkips(pair.interimSkips) ?? formatIdleWait(pair.idleWait);
     console.log(`${pair.feature}\t${pair.reviewerConnected ? "connected" : "disconnected"}\t${pair.mode}/${pair.activity}\t${pair.status}${idle ? ` (${idle})` : ""}\t${pair.projectRoot}`);
+    if (pair.browserArgs?.length) console.log(`  Playwright ${pair.browserArgs.map((argument) => JSON.stringify(argument)).join(" ")}`);
     for (const lease of pair.leases ?? []) console.log(`  ${formatLease(lease)}`);
   }
 }
@@ -1134,10 +1137,27 @@ async function waitForPairRoot(feature, repositoryRoot, worktreeName, timeoutMs 
   throw new Error(`Timed out waiting for Claude to create and report worktree '${worktreeName}'. Check the Claude terminal for its startup error.`);
 }
 
+async function browserOptionsFrom(options) {
+  const host = options["browser-host"];
+  const spki = options["browser-spki"];
+  if (options["clear-browser-options"]) {
+    if (host !== undefined || spki !== undefined) throw new Error("Use --clear-browser-options by itself.");
+    return null;
+  }
+  if (host === undefined && spki === undefined) return undefined;
+  if (loadConfig().playwrightEnabled === false) throw new Error("Playwright is disabled for this reviewer instance.");
+  const { pairBrowserOptionsSchema } = await import("../dist/pair-browser.js");
+  const parsed = pairBrowserOptionsSchema.safeParse({ host, spki });
+  if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid browser options.");
+  return parsed.data;
+}
+
 async function startReviewer(options, passthrough) {
   const repositoryRoot = resolveProjectRoot(options["project-root"]);
   assertGitRepository(repositoryRoot);
   const selectors = [options.resume, options.last, options.session].filter(Boolean);
+  const browserOptions = await browserOptionsFrom(options);
+  if (browserOptions !== undefined && !options.feature) throw new Error("Browser options require a paired feature.");
   if (options.profile && !["off", "manual", "once", "auto"].includes(String(options.profile))) throw new Error("--profile must be off, manual, once, or auto.");
   if (selectors.length > 1) throw new Error("Use only one of --resume, --last, or --session.");
   if (options.resume && options.prompt) throw new Error("The session picker cannot accept an initial prompt.");
@@ -1151,7 +1171,7 @@ async function startReviewer(options, passthrough) {
     const worktreeName = options.worktree ? String(options.worktree) : undefined;
     const projectRoot = await waitForPairRoot(String(options.feature), repositoryRoot, worktreeName);
     launchRoot = projectRoot;
-    let pair = await bridgeRequest("/pair/codex", { feature: options.feature, projectRoot: repositoryRoot, worktreeName });
+    let pair = await bridgeRequest("/pair/codex", { feature: options.feature, projectRoot: repositoryRoot, worktreeName, browserOptions });
     if (options.profile) pair = await configurePairMode(pair, options.profile);
     args.push(...pairedCodexArguments(pair, projectRoot, passthrough));
   } else if (options.session) args.push("resume", String(options.session), "-C", repositoryRoot);
@@ -1189,6 +1209,11 @@ function pairChildArguments(kind, options, passthrough) {
   if (options["project-root"]) values.push("--project-root", String(options["project-root"]));
   if (options.worktree) values.push("--worktree", String(options.worktree));
   if (kind === "start-reviewer" && options.profile) values.push("--profile", String(options.profile));
+  if (kind === "start-reviewer") {
+    for (const flag of browserFlags) {
+      if (options[flag] !== undefined) values.push(`--${flag}`, ...(options[flag] === true ? [] : [String(options[flag])]));
+    }
+  }
   if (kind === "start-coder" && options["auto-delivery"]) values.push("--auto-delivery");
   if (kind === "start-coder" && passthrough.length) values.push("--", ...passthrough);
   return values;
@@ -1233,6 +1258,7 @@ function launchDetached(spec, cwd) {
 async function startPair(options, passthrough) {
   const feature = requireOption(options, "feature");
   const worktree = options.worktree ?? ((options["with-worktree"] || options.wt) ? feature : undefined);
+  await browserOptionsFrom(options);
   if (options.profile && !["off", "manual", "once", "auto"].includes(String(options.profile))) throw new Error("--profile must be off, manual, once, or auto.");
   const terminal = validatedTerminal(options.terminal ?? loadConfig().defaultTerminal);
   if (worktree !== undefined && !String(worktree).trim()) throw new Error("--worktree requires a non-empty name.");
@@ -1390,6 +1416,7 @@ function usage() {
   console.log("Terminals: create/setup/start-pair --terminal <auto|herdr|print> (herder is an alias); terminal [auto|herdr|print] shows or saves the instance default. Herdr uses hc on PATH.");
   console.log("Diagnostics: doctor [--feature <name>] checks local setup, broker health, and optional pair status.");
   console.log("Pair monitoring: watch --feature <name> [--json] [--until <match,...>]; review-options --feature <name> [--interim <skip|review>] [--delivery next-prompt] [--idle-minutes <minutes>] [--interim-stall-skips <count>] [--interim-stall-minutes <minutes>]");
+  console.log("Pair Playwright options: start-pair --feature <name> [--browser-host <private DNS name>] [--browser-spki <SHA-256 base64>] [--clear-browser-options]");
   console.log("Work leases: lock acquire|run <name> --feature <name> --mode shared|exclusive [--ttl <minutes>] [--wait]; lock run <name> --holder solo:<name> [--mode shared|exclusive] [--ttl <minutes>] [--wait] -- <command>; lock release <name> --feature <name>|--holder solo:<name> --lease-id <id>; lock status [--json]");
   console.log("Automatic queued revisions (preview): start-pair --feature <name> --auto-delivery.");
   console.log(`Usage: reviewer <command> [options] [-- tool arguments]\n\nCommands:\n  create          Clone and initialize an isolated reviewer\n  setup           Install, test, bind, and scan this reviewer\n  login           Authenticate its isolated Codex home\n  policy          Create or refresh the private review policy\n  tools           Detect and curate private application review tools\n  default-mode    Set the mode inherited by new workstreams\n  notifications   Enable or disable desktop notifications\n  start-pair      Open paired Claude and Codex terminals [--worktree <name>]\n  start-coder     Run the paired Claude session\n  start-reviewer  Run the paired or standalone Codex session\n  ensure          Ensure the background bridge is running\n  pairs           List feature pairs and reviewer connection states\n  report          Print the live checkpoint report [--full]\n  stop            Gracefully stop the background bridge\n  update          Fast-forward and reconfigure this reviewer`);
