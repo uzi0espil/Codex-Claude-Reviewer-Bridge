@@ -32,6 +32,8 @@ import {
 } from "./review-tools-store.js";
 import { resolveActiveProjectRoot } from "./active-project-root.js";
 import { samePath } from "./worktree.js";
+import { executeLeasedReviewTool, type ReviewerLeaseOptions } from "./leased-review-tool.js";
+import { maxLeaseMinutes } from "./work-leases.js";
 
 const projectRoot = loadBoundProjectRoot();
 const server = new McpServer({ name: "application-review-tools", version: bridgeVersion });
@@ -275,18 +277,30 @@ server.registerTool("review_tools_write_manifest", {
 for (const recipe of manifest?.tools ?? []) {
   const toolName = `review_${recipe.id}`;
   const rootInputName = recipe.inputs.some(({ name }) => name === "projectRoot") ? "bridgeProjectRoot" : "projectRoot";
+  let leaseInputName = "bridgeWorkLease";
+  while (recipe.inputs.some(({ name }) => name === leaseInputName)) leaseInputName = `_${leaseInputName}`;
   server.registerTool(toolName, {
-    description: `${recipe.description}\nRunner: ${recipe.runner.kind}. Approved evidence: ${recipe.evidence.join(", ") || "user-supplied manifest"}. Commands use argv execution without shell interpolation. For a paired worktree, pass its authoritative root as ${rootInputName}.`,
-    inputSchema: recipeInputObjectSchema(recipe).extend({ [rootInputName]: z.string().min(1) }),
+    description: `${recipe.description}\nRunner: ${recipe.runner.kind}. Approved evidence: ${recipe.evidence.join(", ") || "user-supplied manifest"}. Commands use argv execution without shell interpolation. For a paired worktree, pass its authoritative root as ${rootInputName}. To coordinate an authorized validation with other workloads, set ${leaseInputName} to the exact pair feature and agreed lease name. The recipe waits up to 30 seconds for a shared lease.`,
+    inputSchema: recipeInputObjectSchema(recipe).extend({
+      [rootInputName]: z.string().min(1),
+      [leaseInputName]: z.object({
+        feature: z.string().min(1), name: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/i),
+        ttlMinutes: z.number().int().min(1).max(maxLeaseMinutes).optional()
+      }).optional()
+    }),
     annotations: recipe.annotations
-  }, async (input) => {
+  }, async (input, context) => {
     try {
       if (readReviewToolsManifestFile(undefined, projectRoot)?.sha256 !== loadedManifestSha256) {
         throw new Error("The approved manifest changed. Restart the bridge and reconnect Codex before executing validation tools.");
       }
       const values = { ...(input as Record<string, unknown>) };
       const root = effectiveRoot(typeof values[rootInputName] === "string" ? values[rootInputName] as string : undefined);
+      const lease = values[leaseInputName] as ReviewerLeaseOptions | undefined;
       delete values[rootInputName];
+      delete values[leaseInputName];
+      if (lease) return result(await runner.runExclusive(recipe.id,
+        () => executeLeasedReviewTool({ recipe, values, projectRoot: root }, lease, context.mcpReq.signal)));
       return result(await executeReviewTool(runner, recipe as ReviewToolRecipe, values, root));
     } catch (error) {
       return failure(error);

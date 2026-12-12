@@ -133,10 +133,11 @@ estimated current system boot is recovered even if its recorded PID now belongs
 to an unrelated process. `reviewer pairs` reports stored features and
 their live reviewer connection states. `stop` remains instance-wide.
 
-Named work leases coordinate participating workloads across live Claude launches
-within this broker. A launch generation in the Claude launcher lock distinguishes
-relaunches of the same feature. Per-name admission honors queued exclusives.
-Grants and their watch events are saved together before acknowledgement. Restart
+Named work leases coordinate paired Claude, solo, and approved reviewer workloads
+within this broker. Paired Claude uses its launcher generation. Solo and reviewer
+commands register a process owner, and reviewers have a separate identity within
+the feature. Per-name admission honors queued exclusives.
+Pair grants and their watch events are saved together before acknowledgement. Restart
 reconciles expired grants and missing owners before accepting acquisitions.
 Waiters are connection-scoped and requeue after restart. Managed commands retain
 a cleanup hold on expiry or owner exit until their wrapper confirms cleanup,

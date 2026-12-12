@@ -841,11 +841,26 @@ function routeLease(route: string, res: ServerResponse, body: any): void {
     if (!["/lock/acquire", "/lock/arm", "/lock/check", "/lock/release"].includes(route)) {
       throw new LeaseError(404, "Unknown lease operation.");
     }
-    if (typeof body?.feature !== "string" || !/[a-z0-9._]/i.test(body.feature)) {
-      throw new LeaseError(400, "A valid feature is required.");
+    if (!body || typeof body !== "object") throw new LeaseError(400, "A lease request is required.");
+    const solo = typeof body.holder === "string" && /^solo:[a-z0-9][a-z0-9._-]{0,63}$/i.test(body.holder)
+      ? body.holder.toLowerCase() as `solo:${string}` : undefined;
+    const reviewer = route === "/lock/acquire" && body.holder === "reviewer";
+    if (body.holder !== undefined && !solo && !reviewer) throw new LeaseError(400, "Invalid lease holder.");
+    let feature: string | undefined;
+    if (solo) {
+      if (body.feature !== undefined) throw new LeaseError(400, "Solo holders do not use a pair feature.");
+    } else {
+      if (typeof body.feature !== "string" || !/[a-z0-9._]/i.test(body.feature)) {
+        throw new LeaseError(400, "A valid feature is required.");
+      }
+      feature = featureKey(body.feature);
+      const pair = store.get(feature);
+      if (!pair) throw new LeaseError(404, "Unknown feature.");
+      if (reviewer && (!pair.codexThreadId || pair.worktreePending ||
+          typeof body.projectRoot !== "string" || !samePath(pair.projectRoot, body.projectRoot))) {
+        throw new LeaseError(409, "Reviewer leases require an initialized pair for the recipe's project root.");
+      }
     }
-    const feature = featureKey(body.feature);
-    if (!store.get(feature)) throw new LeaseError(404, "Unknown feature.");
     if (typeof body.name !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(body.name)) {
       throw new LeaseError(400, "Lease names must start with a letter or digit and contain up to 64 letters, digits, dots, underscores, or hyphens.");
     }
@@ -854,16 +869,17 @@ function routeLease(route: string, res: ServerResponse, body: any): void {
     if (route !== "/lock/acquire") {
       if (!uuid(body.id)) throw new LeaseError(400, "A lease ID is required.");
       const action = route === "/lock/release" ? "release" : route === "/lock/arm" ? "arm" : "check";
-      return send(res, 200, leases.operate(feature, name, body.id, action));
+      return send(res, 200, leases.operate(feature, name, body.id, action, solo));
     }
     const minutes = body.minutes ?? defaultLeaseMinutes;
-    if ((body.mode !== "shared" && body.mode !== "exclusive") || !Number.isInteger(minutes) ||
+    if ((body.mode !== "shared" && body.mode !== "exclusive") || (reviewer && body.mode !== "shared") || !Number.isInteger(minutes) ||
         minutes < 1 || minutes > maxLeaseMinutes || !uuid(body.generation) || !uuid(body.requestId) ||
         (body.wait !== undefined && typeof body.wait !== "boolean")) {
-      throw new LeaseError(400, `Acquisition requires a launch generation, request ID, shared or exclusive mode, and a TTL of 1–${maxLeaseMinutes} minutes.`);
+      throw new LeaseError(400, `Acquisition requires an owner generation, request ID, permitted mode, and a TTL of 1–${maxLeaseMinutes} minutes.`);
     }
     if (res.destroyed) return;
-    const cancel = leases.acquire({ feature, name, minutes, mode: body.mode, generation: body.generation, requestId: body.requestId },
+    const cancel = leases.acquire({ feature, holder: reviewer ? "reviewer" : solo, name, minutes, mode: body.mode,
+      generation: body.generation, requestId: body.requestId },
       body.wait === true, (result) => {
         if (res.destroyed) return;
         if (result instanceof LeaseError) send(res, result.status, { error: result.message });

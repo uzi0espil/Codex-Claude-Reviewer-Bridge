@@ -15,6 +15,6 @@ export async function bridgeRequest<T = any>(route: string, body: unknown, signa
     signal
   });
   const result = await response.json() as any;
-  if (!response.ok) throw new Error(result.error ?? `Bridge returned HTTP ${response.status}.`);
+  if (!response.ok) throw Object.assign(new Error(result.error ?? `Bridge returned HTTP ${response.status}.`), { status: response.status });
   return result as T;
 }

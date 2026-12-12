@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { runtimeDirectory } from "./paths.js";
 import { StateStore } from "./store.js";
 import { FeaturePair, PairTransition, StoredWorkLease, WorkLease } from "./types.js";
+import { liveProcessLeaseOwner } from "./process-lease-owner.js";
 
 export const defaultLeaseMinutes = 30;
 export const maxLeaseMinutes = 1440;
@@ -34,13 +35,14 @@ export class LeaseError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-interface Request {
-  feature: string;
+interface Request extends Pick<WorkLease, "feature" | "holder" | "name" | "mode"> {
   generation: string;
   requestId: string;
-  name: string;
-  mode: WorkLease["mode"];
   minutes: number;
+}
+
+function sameOwner(left: Request | StoredWorkLease, right: Request | StoredWorkLease): boolean {
+  return left.feature === right.feature && left.holder === right.holder && left.name === right.name;
 }
 
 type Waiter = Request & { finish: (result: WorkLease | LeaseError) => void };
@@ -51,7 +53,8 @@ export class WorkLeases {
   private closed = false;
 
   constructor(private store: StateStore, private liveLaunch = readLiveLaunch,
-    private now = Date.now, private onError: (error: unknown) => void = console.error) {}
+    private now = Date.now, private onError: (error: unknown) => void = console.error,
+    private liveProcess = liveProcessLeaseOwner) {}
 
   start(): void {
     this.tick();
@@ -70,14 +73,23 @@ export class WorkLeases {
   }
 
   private held(): StoredWorkLease[] {
-    return this.store.all().flatMap((pair) => pair.workLeases ?? []);
+    return [...this.store.soloWorkLeases(), ...this.store.all().flatMap((pair) => pair.workLeases ?? [])];
   }
 
   private record(lease: StoredWorkLease, type: PairTransition["type"], replacement?: StoredWorkLease): void {
-    const pair = this.store.get(lease.feature)!;
-    const leases = (pair.workLeases ?? []).filter(({ id }) => id !== lease.id);
+    const pair = lease.feature ? this.store.get(lease.feature) : undefined;
+    if (lease.feature && !pair) throw new LeaseError(404, "Unknown feature.");
+    const current = pair ? pair.workLeases ?? [] : this.store.soloWorkLeases();
+    const leases = current.filter(({ id }) => id !== lease.id);
     if (replacement) leases.push(replacement);
-    this.store.setWorkLeases(pair, leases, { type, lease: publicLease(replacement ?? lease) });
+    if (pair) this.store.setWorkLeases(pair, leases, { type, lease: publicLease(replacement ?? lease) });
+    else this.store.setSoloWorkLeases(leases);
+  }
+
+  private ownerAlive(owner: Request | StoredWorkLease): boolean {
+    const { feature, holder, generation } = owner;
+    return holder ? this.liveProcess({ feature, holder, generation })
+      : Boolean(feature && this.liveLaunch(feature) === generation);
   }
 
   active(pair?: FeaturePair): WorkLease[] {
@@ -95,16 +107,20 @@ export class WorkLeases {
   acquire(request: Request, wait: boolean, finish: Waiter["finish"]): () => void {
     if (this.closed) throw new LeaseError(503, "Broker is restarting.");
     this.tick();
-    if (this.liveLaunch(request.feature) !== request.generation) throw new LeaseError(409, "The Claude launch for this feature has ended or changed.");
-    const existing = this.held().find((lease) => lease.feature === request.feature && lease.name === request.name);
+    if (!this.ownerAlive(request)) throw new LeaseError(409, "The lease owner has ended or changed.");
+    const existing = this.held().find((lease) => sameOwner(lease, request));
     if (existing) {
       if (existing.requestId !== request.requestId || existing.generation !== request.generation ||
-          existing.mode !== request.mode || existing.draining) throw new LeaseError(409, "This pair already holds or is cleaning up that lease.");
+          existing.mode !== request.mode || existing.draining) throw new LeaseError(409, "This owner already holds or is cleaning up that lease.");
       finish(publicLease(existing));
       return () => {};
     }
-    const index = this.queue.findIndex((item) => item.feature === request.feature && item.name === request.name);
-    if (index !== -1 && this.queue[index].requestId !== request.requestId) throw new LeaseError(409, "This pair is already waiting for that lease.");
+    const index = this.queue.findIndex((item) => sameOwner(item, request));
+    if (index !== -1 && (this.queue[index].requestId !== request.requestId ||
+        this.queue[index].generation !== request.generation)) throw new LeaseError(409, "This owner is already waiting for that lease.");
+    if (request.holder === "reviewer" && this.blockedByPairedClaude(request)) {
+      throw new LeaseError(409, "The paired Claude session is blocking this lease. Release its workload lease before running the reviewer recipe.");
+    }
     if (!wait && (this.queue.some((item) => item.name === request.name) || !this.compatible(request))) {
       throw new LeaseError(409, "Lease is busy.");
     }
@@ -126,27 +142,33 @@ export class WorkLeases {
       (lease.draining || lease.mode === "exclusive" || request.mode === "exclusive"));
   }
 
+  private blockedByPairedClaude(request: Request): boolean {
+    return this.held().some((lease) => !lease.holder && lease.feature === request.feature && lease.name === request.name &&
+      (lease.mode === "exclusive" || lease.draining ||
+        this.queue.some((item) => item.name === request.name && item.mode === "exclusive")));
+  }
+
   tick(): void {
     if (this.closed) return;
     const now = this.now();
     for (const lease of this.held()) {
       if (lease.draining) continue;
       const reason = Date.parse(lease.expiresAt) <= now ? "expired"
-        : this.liveLaunch(lease.feature) !== lease.generation ? "owner-exited" : undefined;
+        : !this.ownerAlive(lease) ? "owner-exited" : undefined;
       if (!reason) continue;
       if (lease.managed) this.record(lease, "lease-draining", { ...lease, draining: reason });
       else this.record(lease, reason === "expired" ? "lease-expired" : "lease-owner-exited");
     }
     const blocked = new Set<string>();
     for (const waiter of [...this.queue]) {
-      if (this.liveLaunch(waiter.feature) !== waiter.generation) {
-        this.dequeue(waiter, new LeaseError(409, "The Claude launch for this feature has ended or changed."));
+      if (!this.ownerAlive(waiter)) {
+        this.dequeue(waiter, new LeaseError(409, "The lease owner has ended or changed."));
       } else if (blocked.has(waiter.name) || !this.compatible(waiter)) {
         blocked.add(waiter.name);
       } else {
         const grantTime = this.now();
         const lease: StoredWorkLease = {
-          id: randomUUID(), name: waiter.name, feature: waiter.feature, generation: waiter.generation,
+          id: randomUUID(), name: waiter.name, feature: waiter.feature, holder: waiter.holder, generation: waiter.generation,
           requestId: waiter.requestId, mode: waiter.mode, grantedAt: new Date(grantTime).toISOString(),
           expiresAt: new Date(grantTime + waiter.minutes * 60_000).toISOString()
         };
@@ -161,10 +183,11 @@ export class WorkLeases {
     waiter.finish(result);
   }
 
-  operate(feature: string, name: string, id: string, action: "arm" | "release" | "check"): WorkLease {
+  operate(feature: string | undefined, name: string, id: string, action: "arm" | "release" | "check", soloHolder?: string): WorkLease {
     if (this.closed) throw new LeaseError(503, "Broker is restarting.");
     this.tick();
-    const lease = this.store.get(feature)?.workLeases?.find((item) => item.name === name && item.id === id);
+    const held = feature ? this.store.get(feature)?.workLeases : this.store.soloWorkLeases();
+    const lease = held?.find((item) => item.name === name && item.id === id && (feature || item.holder === soloHolder));
     if (!lease) throw new LeaseError(404, "Matching lease is no longer held.");
     if (action !== "release" && lease.draining) throw new LeaseError(409, "The lease has ended and cleanup is required.");
     if (action === "arm" && !lease.managed) {
