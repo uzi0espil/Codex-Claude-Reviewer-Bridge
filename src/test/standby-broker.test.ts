@@ -145,6 +145,9 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   assert.equal(reviewing.autoRoundLimit, 3);
   assert.equal(reviewing.pending.source, "pull-queue");
   assert.equal(nextTurn, 1);
+  const threadLaunch = messages.find((message) => message.method === "thread/start" || message.method === "thread/resume");
+  assert.ok(threadLaunch);
+  assert.equal(fs.realpathSync(threadLaunch.params.config["mcp_servers.review_bridge.cwd"]), fs.realpathSync(root));
   const injections = messages.filter((message) => message.method === "thread/inject_items");
   assert.ok(injections.some((message) => JSON.stringify(message).includes("chosen color")));
   assert.ok(injections.some((message) => JSON.stringify(message).includes("Latest blue handoff")));

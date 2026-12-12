@@ -166,7 +166,10 @@ async function initializeCodexThread(feature: string): Promise<FeaturePair> {
   let pair = store.get(feature);
   if (!pair) throw new Error(`Unknown feature '${feature}'. Launch a paired session first.`);
   const browserConfig = pairBrowserConfigPath(pair.browserOptions);
-  const config = browserConfig ? { "mcp_servers.playwright.env.PLAYWRIGHT_MCP_CONFIG": browserConfig } : undefined;
+  // The bridge MCP uses its own instance files. Its working directory must
+  // outlive the pair because a loaded Codex thread can keep the helper running.
+  const config: Record<string, string> = { "mcp_servers.review_bridge.cwd": reviewerRoot };
+  if (browserConfig) config["mcp_servers.playwright.env.PLAYWRIGHT_MCP_CONFIG"] = browserConfig;
   let threadId: string | undefined;
   if (pair.codexThreadId) {
     if (threadBrowserConfigs.has(pair.codexThreadId) && threadBrowserConfigs.get(pair.codexThreadId) !== browserConfig) {
