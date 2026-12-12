@@ -285,6 +285,12 @@ are reused. If a live Herdr terminal holds the server name but fails the broker
 process check, startup prints its address and recovery commands. Endpoint metadata records
 `herdrTerminal` when available, and `just pairs` displays the server owner.
 
+Use `just pair <feature> --browser-host app.home.arpa --browser-spki <base64>`
+to map one private name to loopback and pin a SHA-256 SPKI hash in that
+pair's Playwright MCP. Both options are optional and replace the saved
+settings when supplied. Close the reviewer before changing them or using
+`--clear-browser-options`. `just pairs` prints the effective flags.
+
 The opt-in `node scripts/herdr-server-live-smoke.mjs` checks the real Windows/hc
 lifetime boundary using an isolated reviewer and two remote pair clients. It
 kills the starter terminals and verifies the same broker PID and surviving

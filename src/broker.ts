@@ -7,9 +7,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { spawn, ChildProcess } from "node:child_process";
 import { AppServerClient, CompletedTurn, StartedTurn } from "./app-server.js";
 import { AppServerProxy } from "./app-server-proxy.js";
-import { endpointPath, featureKey, logPath, reviewerRoot, runtimeDirectory } from "./paths.js";
+import { endpointPath, featureKey, localConfigPath, logPath, reviewerRoot, runtimeDirectory } from "./paths.js";
 import { StateStore } from "./store.js";
 import { idleTransition, maxIdleMinutes } from "./pair-idle.js";
+import { pairBrowserArguments, pairBrowserConfigPath, pairBrowserOptionsSchema } from "./pair-browser.js";
 import { AutoReviewDecision, BridgeMode, ClaudeHookInput, EndpointFile, FeaturePair, PairTransition } from "./types.js";
 import { buildPulledReviewPrompt, buildReviewContextSeed, buildReviewPrompt, reviewContextSnapshot } from "./review-prompt.js";
 import { autoRoundLimitError, autoRoundLimitForMode, modeAfterUserDecision, reviewTurnCompletion } from "./mode-policy.js";
@@ -54,6 +55,7 @@ const reviewTransitions = new Map<string, Promise<void>>();
 const questionTransitions = new Map<string, Promise<void>>();
 const pulledReviewTransitions = new Map<string, Promise<void>>();
 const threadInitializations = new Map<string, Promise<FeaturePair>>();
+const threadBrowserConfigs = new Map<string, string | undefined>();
 const activeCodexThreads = new Set<string>();
 const token = randomBytes(32).toString("hex");
 const brokerStartedAt = new Date().toISOString();
@@ -163,18 +165,28 @@ async function startAppServer(): Promise<string> {
 async function initializeCodexThread(feature: string): Promise<FeaturePair> {
   let pair = store.get(feature);
   if (!pair) throw new Error(`Unknown feature '${feature}'. Launch a paired session first.`);
+  const browserConfig = pairBrowserConfigPath(pair.browserOptions);
+  const config = browserConfig ? { "mcp_servers.playwright.env.PLAYWRIGHT_MCP_CONFIG": browserConfig } : undefined;
   let threadId: string | undefined;
   if (pair.codexThreadId) {
+    if (threadBrowserConfigs.has(pair.codexThreadId) && threadBrowserConfigs.get(pair.codexThreadId) !== browserConfig) {
+      if (activeCodexThreads.has(pair.codexThreadId) || appProxy?.connected(feature)) {
+        throw new Error("Close the paired Codex reviewer and let its current turn finish before changing browser options.");
+      }
+      await app.unsubscribeThread(pair.codexThreadId);
+      threadBrowserConfigs.delete(pair.codexThreadId);
+    }
     try {
-      await app.resumeThread(pair.codexThreadId, pair.projectRoot);
+      await app.resumeThread(pair.codexThreadId, pair.projectRoot, config);
       threadId = pair.codexThreadId;
     } catch (error) {
       if (isUsageLimit(error)) throw error;
+      threadBrowserConfigs.delete(pair.codexThreadId);
       log(`Could not resume ${pair.codexThreadId}; creating replacement: ${String(error)}`);
     }
   }
   if (!threadId) {
-    threadId = await app.createThread(pair.projectRoot, pair.displayName);
+    threadId = await app.createThread(pair.projectRoot, pair.displayName, config);
     pair = store.update(pair.feature, (current) => {
       current.codexThreadId = threadId;
       current.reviewContextSha256 = undefined;
@@ -185,6 +197,7 @@ async function initializeCodexThread(feature: string): Promise<FeaturePair> {
     // replacement was created by a hook rather than an interactive launcher.
     appProxy?.urlFor(pair.feature, threadId);
   }
+  threadBrowserConfigs.set(threadId, browserConfig);
 
   pair = store.get(pair.feature) ?? pair;
   if (pair.workstreamContext && pair.workstreamContextThreadId !== threadId) {
@@ -762,6 +775,7 @@ function publicPair(pair: FeaturePair): Record<string, unknown> {
   return {
     ...pair,
     events: undefined,
+    browserArgs: pair.browserOptions ? pairBrowserArguments(pair.browserOptions) : undefined,
     interimSkips: publicInterimSkips(pair),
     idleWait: pair.idleMinutes === 0 ? undefined : pair.idleWait,
     workLeases: undefined,
@@ -1060,11 +1074,24 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
     return send(res, 200, { state: pair.worktreePending ? "pending" : "ready", projectRoot: pair.projectRoot });
   }
   if (req.url === "/pair/codex" && req.method === "POST") {
+    const browser = pairBrowserOptionsSchema.nullable().optional().safeParse(body.browserOptions);
+    if (!browser.success) return send(res, 400, { error: browser.error.issues[0]?.message ?? "Invalid browser options." });
+    if (browser.data && fs.existsSync(localConfigPath) &&
+        JSON.parse(fs.readFileSync(localConfigPath, "utf8")).playwrightEnabled === false) {
+      return send(res, 409, { error: "Playwright is disabled for this reviewer instance." });
+    }
     let pair = store.ensure(String(body.feature), String(body.projectRoot), readInstanceDefaultMode(), body.worktreeName ? String(body.worktreeName) : undefined);
     if (pair.worktreePending) return send(res, 409, { error: "Claude has not reported the requested worktree yet." });
     if (pair.worktreeName) {
       const repositoryRoot = pair.repositoryRoot ?? pair.projectRoot;
       await app.inheritWorktreeTrust(repositoryRoot, pair.projectRoot, path.join(reviewerRoot, "config.toml"));
+    }
+    if (browser.data !== undefined && JSON.stringify(browser.data) !== JSON.stringify(pair.browserOptions ?? null)) {
+      if (threadInitializations.has(pair.feature) || pair.pending || pair.activeQuestionAdvisory || pair.pulledReview ||
+          appProxy?.connected(pair.feature) || (pair.codexThreadId && activeCodexThreads.has(pair.codexThreadId))) {
+        return send(res, 409, { error: "Close the paired Codex reviewer and finish its current review before changing browser options." });
+      }
+      pair = store.update(pair.feature, (value) => { value.browserOptions = browser.data ?? undefined; });
     }
     pair = await ensureCodexThread(pair);
     send(res, 200, { ...publicPair(pair), appServerUrl: appProxy!.urlFor(pair.feature, pair.codexThreadId!) });

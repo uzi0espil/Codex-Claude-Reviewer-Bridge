@@ -196,28 +196,34 @@ export class AppServerClient extends EventEmitter {
     this.socket?.close();
   }
 
-  async createThread(projectRoot: string, name: string): Promise<string> {
+  async createThread(projectRoot: string, name: string, config?: JsonObject): Promise<string> {
     const result = await this.request("thread/start", {
       cwd: projectRoot,
       runtimeWorkspaceRoots: [projectRoot],
       approvalPolicy: "never",
       permissions: reviewPermissions,
-      ephemeral: false
+      ephemeral: false,
+      config
     });
     const threadId = String(result.thread.id);
     await this.request("thread/name/set", { threadId, name });
     return threadId;
   }
 
-  async resumeThread(threadId: string, projectRoot: string): Promise<void> {
+  async resumeThread(threadId: string, projectRoot: string, config?: JsonObject): Promise<void> {
     await this.request("thread/resume", {
       threadId,
       cwd: projectRoot,
       runtimeWorkspaceRoots: [projectRoot],
       approvalPolicy: "never",
       permissions: reviewPermissions,
-      excludeTurns: true
+      excludeTurns: true,
+      config
     });
+  }
+
+  async unsubscribeThread(threadId: string): Promise<void> {
+    await this.request("thread/unsubscribe", { threadId }, 10_000);
   }
 
   async seedContext(threadId: string, text: string): Promise<void> {

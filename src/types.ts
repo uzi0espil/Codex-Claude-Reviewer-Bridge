@@ -1,3 +1,5 @@
+import type { PairBrowserOptions } from "./pair-browser.js";
+
 export type BridgeMode = "off" | "manual" | "once" | "auto";
 export type DefaultBridgeMode = Exclude<BridgeMode, "once">;
 export type PairStatus =
@@ -133,6 +135,7 @@ export interface QuestionAdvisory {
 }
 
 export interface FeaturePair {
+  browserOptions?: PairBrowserOptions;
   events?: PairEvent[];
   workLeases?: StoredWorkLease[];
   skipInterimReviews?: boolean;
