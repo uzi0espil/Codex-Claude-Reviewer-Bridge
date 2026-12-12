@@ -21,7 +21,7 @@ const startupLockPath = path.join(runtimeDirectory, "startup.lock");
 const optionNames = new Set([
   "project-root", "project-name", "destination", "template-repository", "feature",
   "profile", "prompt", "session", "ref", "terminal", "worktree", "until", "interim", "delivery",
-  "mode", "ttl", "lease-id", "idle-minutes"
+  "mode", "ttl", "lease-id", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"
 ]);
 const booleanNames = new Set(["skip-playwright", "device-auth", "resume", "last", "full", "with-worktree", "wt", "json", "auto-delivery", "wait"]);
 
@@ -66,7 +66,8 @@ export function validateCommandArguments(command, options, passthrough) {
     "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
     "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree"],
     ensure: [], pairs: [], doctor: ["feature"], stop: [], update: ["ref"], report: ["feature", "full"],
-    watch: ["feature", "json", "until"], "review-options": ["feature", "interim", "delivery", "idle-minutes"],
+    watch: ["feature", "json", "until"],
+    "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
     lock: ["feature", "mode", "ttl", "lease-id", "wait", "json"]
   };
   if (!Object.hasOwn(allowed, command)) throw new Error(`Unknown command: ${command}`);
@@ -358,7 +359,7 @@ async function report(options) {
 }
 
 const watchStates = [
-  "broker-restarted", "checkpoint-created", "checkpoint-superseded", "interim-skipped", "pair-idle",
+  "broker-restarted", "checkpoint-created", "checkpoint-superseded", "interim-skipped", "interim-stalled", "pair-idle",
   "review-started", "review-finished", "paused", "published", "cancelled",
   "feedback-queued", "feedback-dispatch-claimed", "feedback-delivered", "standby-entered", "standby-left", "standby-retry-scheduled",
   "lease-granted", "lease-armed", "lease-released", "lease-expired", "lease-owner-exited", "lease-restored", "lease-draining"
@@ -369,6 +370,14 @@ function formatIdleWait(wait) {
   if (!wait?.reportedAt) return;
   const reason = wait.reason === "interim-skipped" ? "interim reviews skipped" : "awaiting Claude handoff";
   return `no progress since ${wait.since} (${reason})`;
+}
+
+function formatInterimSkips(streak, stalled = Boolean(streak?.stalledAt)) {
+  if (!streak) return;
+  const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(streak.since)) / 1_000));
+  const elapsed = seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m`
+    : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
+  return `${streak.count} interim ${streak.count === 1 ? "skip" : "skips"}, ${elapsed}${stalled ? ", stalled" : ""}`;
 }
 
 export async function watch(options, request = bridgeRequest, write = (line) => console.log(line)) {
@@ -399,18 +408,21 @@ export async function watch(options, request = bridgeRequest, write = (line) => 
     }
     hasConnected = true;
     if (result.snapshot) {
-      const { mode, activity, status, checkpointId, standbyReason, nextRetryAt, feedbackQueued, idleWait, autoOutcome } = result.snapshot;
+      const { mode, activity, status, checkpointId, standbyReason, nextRetryAt, feedbackQueued, idleWait, autoOutcome, interimSkips } = result.snapshot;
       write(options.json ? JSON.stringify({ ...result.snapshot, type: "snapshot", cursor: result.cursor })
         : [feature, "snapshot", mode, activity, status, checkpointId, standbyReason, nextRetryAt,
            feedbackQueued ? "feedback queued" : undefined,
-           formatIdleWait(idleWait),
+           formatInterimSkips(interimSkips) ?? formatIdleWait(idleWait),
            ...((result.snapshot.leases ?? []).map(formatLease))].filter(Boolean).join(" "));
-      if ((idleWait?.reportedAt && until.has("pair-idle")) || until.has(autoOutcome)) return;
+      if ((idleWait?.reportedAt && until.has("pair-idle")) ||
+          (interimSkips?.stalledAt && until.has("interim-stalled")) || until.has(autoOutcome)) return;
     }
     for (const event of result.events ?? []) {
       write(options.json ? JSON.stringify(event) : [
         event.at, event.feature, event.type, event.checkpointId, event.messageId,
         event.decision, event.outcome, event.reason, event.delivery, event.nextRetryAt, event.idleSince,
+        formatInterimSkips(event.interimSkips, event.type === "interim-stalled"),
+        event.interimSkips?.tasks.map((task) => JSON.stringify(task)).join(", "),
         event.lease ? formatLease(event.lease) : undefined
       ].filter(Boolean).join(" "));
       if (until.has(event.type)) return;
@@ -425,22 +437,32 @@ export async function watch(options, request = bridgeRequest, write = (line) => 
 async function reviewOptions(options) {
   const feature = requireOption(options, "feature");
   const { interim, delivery } = options;
-  const idle = options["idle-minutes"];
-  if (interim === undefined && delivery === undefined && idle === undefined) {
-    throw new Error("Specify --interim, --delivery, or --idle-minutes.");
+  const limits = Object.fromEntries([
+    ["idle-minutes", "idleMinutes", 1440],
+    ["interim-stall-skips", "interimStallSkips", 100],
+    ["interim-stall-minutes", "interimStallMinutes", 1440]
+  ].filter(([flag]) => options[flag] !== undefined).map(([flag, field, maximum]) => {
+    const raw = options[flag];
+    if (!/^\d+$/.test(raw) || Number(raw) > maximum) {
+      throw new Error(`--${flag} expects an integer from 0 to ${maximum}.`);
+    }
+    return [field, Number(raw)];
+  }));
+  if (interim === undefined && delivery === undefined && !Object.keys(limits).length) {
+    throw new Error("Specify --interim, --delivery, --idle-minutes, --interim-stall-skips, or --interim-stall-minutes.");
   }
   if (interim !== undefined && interim !== "skip" && interim !== "review") throw new Error("--interim expects skip or review.");
   if (delivery !== undefined && delivery !== "next-prompt") throw new Error("--delivery expects next-prompt.");
-  if (idle !== undefined && (!/^\d+$/.test(idle) || Number(idle) > 1440)) {
-    throw new Error("--idle-minutes expects an integer from 0 to 1440.");
-  }
-  const pair = await bridgeRequest("/pair/review-options", { feature, delivery, idleMinutes: idle === undefined ? undefined : Number(idle),
+  const pair = await bridgeRequest("/pair/review-options", { feature, delivery, ...limits,
     skipInterimReviews: interim === undefined ? undefined : interim === "skip" });
   if (interim !== undefined) {
     console.log(`${pair.displayName}: interim Stops will ${pair.skipInterimReviews ? "skip review in auto mode" : "use the default review workflow"}.`);
   }
   if (delivery !== undefined) console.log(`${pair.displayName}: queued feedback will use the next-prompt path.`);
-  if (idle !== undefined) console.log(`${pair.displayName}: idle alerts ${pair.idleMinutes === 0 ? "disabled" : `after ${pair.idleMinutes} minutes`}.`);
+  if (limits.idleMinutes !== undefined) console.log(`${pair.displayName}: idle alerts ${pair.idleMinutes === 0 ? "disabled" : `after ${pair.idleMinutes} minutes`}.`);
+  if (limits.interimStallSkips !== undefined || limits.interimStallMinutes !== undefined) {
+    console.log(`${pair.displayName}: interim stall thresholds ${pair.interimStallSkips ?? 3} skips and ${pair.interimStallMinutes ?? 10} minutes (0 disables that threshold).`);
+  }
 }
 
 /** Estimated wall-clock boot time; wall-clock adjustments also shift this estimate. */
@@ -585,7 +607,7 @@ async function listPairs() {
   if (endpoint.herdrTerminal) console.log(`Shared server: ${endpoint.herdrTerminal} (review-bridge), PID ${endpoint.pid}`);
   if (!pairs.length) return console.log("No stored feature pairs.");
   for (const pair of pairs) {
-    const idle = formatIdleWait(pair.idleWait);
+    const idle = formatInterimSkips(pair.interimSkips) ?? formatIdleWait(pair.idleWait);
     console.log(`${pair.feature}\t${pair.reviewerConnected ? "connected" : "disconnected"}\t${pair.mode}/${pair.activity}\t${pair.status}${idle ? ` (${idle})` : ""}\t${pair.projectRoot}`);
     for (const lease of pair.leases ?? []) console.log(`  ${formatLease(lease)}`);
   }
@@ -1430,7 +1452,7 @@ function usage() {
   console.log("Folder/tool access: folders <list|add|remove> [path ...]; tools --project-root <registered folder>; permissions");
   console.log("Terminals: create/setup/start-pair --terminal <auto|herdr|print> (herder is an alias); terminal [auto|herdr|print] shows or saves the instance default. Herdr uses hc on PATH.");
   console.log("Diagnostics: doctor [--feature <name>] checks local setup, broker health, and optional pair status.");
-  console.log("Pair monitoring: watch --feature <name> [--json] [--until <match,...>]; review-options --feature <name> [--interim <skip|review>] [--delivery next-prompt] [--idle-minutes <minutes>]");
+  console.log("Pair monitoring: watch --feature <name> [--json] [--until <match,...>]; review-options --feature <name> [--interim <skip|review>] [--delivery next-prompt] [--idle-minutes <minutes>] [--interim-stall-skips <count>] [--interim-stall-minutes <minutes>]");
   console.log("Work leases: lock acquire|run <name> --feature <name> --mode shared|exclusive [--ttl <minutes>] [--wait]; lock release <name> --feature <name> --lease-id <id>; lock status [--json]");
   console.log("Automatic queued revisions (preview): start-pair --feature <name> --auto-delivery.");
   console.log(`Usage: reviewer <command> [options] [-- tool arguments]\n\nCommands:\n  create          Clone and initialize an isolated reviewer\n  setup           Install, test, bind, and scan this reviewer\n  login           Authenticate its isolated Codex home\n  policy          Create or refresh the private review policy\n  tools           Detect and curate private application review tools\n  default-mode    Set the mode inherited by new workstreams\n  notifications   Enable or disable desktop notifications\n  start-pair      Open paired Claude and Codex terminals [--worktree <name>]\n  start-coder     Run the paired Claude session\n  start-reviewer  Run the paired or standalone Codex session\n  ensure          Ensure the background bridge is running\n  pairs           List feature pairs and reviewer connection states\n  report          Print the live checkpoint report [--full]\n  stop            Gracefully stop the background bridge\n  update          Fast-forward and reconfigure this reviewer`);

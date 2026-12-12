@@ -352,11 +352,25 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   assert.equal((await call("/pair/review-options", { skipInterimReviews: true })).value.skipInterimReviews, true);
   assert.equal((await call("/pair/review-options", { idleMinutes: -1 })).status, 400);
   assert.equal((await call("/pair/review-options", { idleMinutes: 1 })).value.idleMinutes, 1);
+  assert.equal((await call("/pair/review-options", { interimStallSkips: 101 })).status, 400);
+  assert.equal((await call("/pair/review-options", { interimStallMinutes: "1" })).status, 400);
+  assert.equal((await call("/pair/review-options", { interimStallSkips: 2, interimStallMinutes: 0 })).status, 200);
   const beforeSkip = nextTurn;
-  const tasks = [{ id: "task-2", type: "shell", status: "running" }];
-  for (const message of ["First skipped handoff", "Second skipped handoff"]) {
-    assert.equal((await hook("stop", { last_assistant_message: message, background_tasks: tasks })).value.kind, "allow");
-  }
+  const tasks = [{ id: "task-2", type: "shell", status: "running", description: "Relay shell", command: "private command" }];
+  const firstSkipped = await hook("stop", { last_assistant_message: "First skipped handoff", background_tasks: tasks });
+  assert.equal(firstSkipped.value.kind, "allow");
+  assert.match(firstSkipped.value.systemMessage, /Review skipped.*Relay shell/);
+  assert.equal((await status()).interimSkips.stalledAt, undefined);
+  assert.equal((await hook("prompt", {})).value.interimSkipNotice, undefined);
+  assert.equal((await hook("prompt", { prompt: "Check status." })).value.interimSkipNotice, firstSkipped.value.systemMessage);
+  assert.equal((await hook("prompt", { prompt: "Check again." })).value.interimSkipNotice, undefined);
+  assert.equal((await hook("stop", { last_assistant_message: "Second skipped handoff", background_tasks: tasks })).value.kind, "allow");
+  const stalled = (await status()).interimSkips;
+  assert.equal(stalled.count, 2);
+  assert.ok(stalled.stalledAt);
+  assert.deepEqual(stalled.tasks, ["Relay shell"]);
+  await hook("stop", { last_assistant_message: "Third skipped handoff", background_tasks: tasks });
+  assert.equal((await call("/watch")).value.snapshot.interimSkips.count, 3);
   assert.equal((await waitingWatch).value.events[0].type, "interim-skipped");
   const idleWait = (await status()).idleWait;
   assert.equal(idleWait.reason, "interim-skipped");
@@ -369,6 +383,11 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   await start();
   assert.equal((await status()).skipInterimReviews, true);
   assert.deepEqual((await status()).idleWait, idleWait);
+  assert.equal((await status()).interimSkips.stalledAt, stalled.stalledAt);
+  await command("force_publish", { codexThreadId: "thread-test", feedback: "Explicit message alongside the skip notice." });
+  const withFeedback = await hook("prompt", { prompt: "Continue the workflow." });
+  assert.match(withFeedback.value.interimSkipNotice, /Relay shell/);
+  assert.match(withFeedback.value.additionalContext, /Explicit message alongside the skip notice/);
   const finalStop = hook("stop", { last_assistant_message: "Final handoff after skipped reviews" });
   const finalReview = await waitFor(status, (value) => Boolean(value.pending?.codexTurnId));
   assert.equal(finalReview.pending.source, "stop");
@@ -380,11 +399,15 @@ test("isolated broker: MCP standby/resume, durable restart, quota failure, and o
   finish(finalReview.pending.codexTurnId, "This review requires a user decision.");
   await waitFor(status, (value) => value.status === "waiting-user");
   assert.equal((await status()).idleWait, undefined);
+  assert.equal((await status()).interimSkips, undefined);
   assert.equal((await call("/watch")).value.snapshot.autoOutcome, "needs_user");
   const pausedEvents = (await call("/watch", { after: cursor })).value.events;
   assert.deepEqual(pausedEvents.map((event: any) => event.type), [
-    "interim-skipped", "interim-skipped", "broker-restarted", "checkpoint-created", "review-started", "review-finished", "paused"
+    "interim-skipped", "interim-skipped", "interim-stalled", "interim-skipped", "broker-restarted",
+    "published", "feedback-queued", "feedback-delivered", "checkpoint-created", "review-started", "review-finished", "paused"
   ]);
+  assert.deepEqual(pausedEvents[2].interimSkips, { count: 2, since: stalled.since, tasks: ["Relay shell"] });
+  assert.doesNotMatch(JSON.stringify(pausedEvents), /private command/);
   assert.equal(pausedEvents.at(-2).decision, "needs_user");
   assert.equal(pausedEvents.at(-1).reason, "needs-user");
   assert.ok(!JSON.stringify(pausedEvents).includes("handoff"));

@@ -192,11 +192,22 @@ background-task field, the bridge preserves the normal review behavior.
 
 `just review-options <feature> --interim skip` saves an opt-in setting for the
 pair. In active auto mode, an interim Stop is journaled and released without
-starting a checkpoint review. The first final Stop uses the usual held review
-and receives the recorded events as context. Findings on completed parallel
+starting a checkpoint review. Claude Code displays which background tasks
+caused the skip. The bridge attaches the latest skip notice to the next user
+prompt alongside any queued review feedback. The first final Stop uses the usual
+held review and receives the recorded events as context. Findings on completed parallel
 work may therefore wait for the final Stop. Manual and usage-limit standby
 still follow their existing resume rules. Use `--interim review` to restore
 the default.
+
+While skips continue, `just pairs` shows their count and elapsed time.
+The broker emits one `interim-stalled` event per streak with the latest task
+labels after three skips or ten minutes, whichever comes first. The timer
+can fire after a single skipped Stop. Configure the thresholds per pair with
+`just review-options <feature> --interim-stall-skips <count> --interim-stall-minutes <minutes>`.
+Set either threshold to `0` to disable it. Use
+`just watch <feature> --until interim-stalled` to wait for the alert.
+A reviewable Stop or a different Claude session clears the streak.
 
 When a Stop is skipped or the bridge delivers feedback directly to a held
 Stop, it expects another Claude handoff. If no progress is observed for ten

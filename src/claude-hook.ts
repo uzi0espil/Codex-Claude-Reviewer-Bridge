@@ -38,12 +38,15 @@ async function main(): Promise<void> {
     return;
   }
   if (event === "prompt") {
-    const result = await bridgeRequest<{ additionalContext?: string; sessionTitle?: string }>("/hook/prompt", { feature, input });
+    const result = await bridgeRequest<{
+      additionalContext?: string; interimSkipNotice?: string; sessionTitle?: string
+    }>("/hook/prompt", { feature, input });
+    const context = [result.interimSkipNotice, result.additionalContext].filter(Boolean).join("\n\n");
     output({
       ...(result.additionalContext ? { systemMessage: "Queued agent review attached to this prompt for Claude to challenge or adapt." } : {}),
       hookSpecificOutput: {
         hookEventName: "UserPromptSubmit",
-        ...(result.additionalContext ? { additionalContext: result.additionalContext } : {}),
+        ...(context ? { additionalContext: context } : {}),
         ...(result.sessionTitle ? { sessionTitle: result.sessionTitle } : {})
       }
     });

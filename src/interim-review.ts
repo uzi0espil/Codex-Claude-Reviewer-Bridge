@@ -1,7 +1,41 @@
-import { ClaudeBackgroundTask, FeaturePair } from "./types.js";
+import { ClaudeBackgroundTask, FeaturePair, PairTransition } from "./types.js";
 
 const maxBackgroundTasks = 10;
 const maxBackgroundTaskFieldLength = 300;
+const defaultInterimStallSkips = 3;
+const defaultInterimStallMinutes = 10;
+
+export function recordInterimSkip(
+  pair: FeaturePair, sessionId: string, tasks: ClaudeBackgroundTask[], at: string
+): NonNullable<FeaturePair["interimSkips"]> {
+  const previous = pair.interimSkips?.sessionId === sessionId ? pair.interimSkips : undefined;
+  return {
+    sessionId,
+    count: (previous?.count ?? 0) + 1,
+    since: previous?.since ?? at,
+    tasks: tasks.map((task) => (task.name ?? task.description ?? `${task.type} ${task.id}`)
+      .replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim().slice(0, 100) || "background task"),
+    noticePending: true,
+    stalledAt: previous?.stalledAt
+  };
+}
+
+export function interimSkipNotice(tasks: string[]): string {
+  const count = tasks.length;
+  const labels = tasks.slice(0, 3).map((task) => JSON.stringify(task));
+  if (count > labels.length) labels.push(`+${count - labels.length} more`);
+  return `Review skipped: ${count} background ${count === 1 ? "task is" : "tasks are"} still running (${labels.join(", ")}). The bridge reviews the first Stop without background work.`;
+}
+
+export function interimStallTransition(pair: FeaturePair, now: number): PairTransition | undefined {
+  const streak = pair.interimSkips;
+  if (!streak || streak.stalledAt) return;
+  const skips = pair.interimStallSkips ?? defaultInterimStallSkips;
+  const minutes = pair.interimStallMinutes ?? defaultInterimStallMinutes;
+  if ((skips > 0 && streak.count >= skips) || (minutes > 0 && now - Date.parse(streak.since) >= minutes * 60_000)) {
+    return { type: "interim-stalled", interimSkips: { count: streak.count, since: streak.since, tasks: streak.tasks } };
+  }
+}
 
 function boundedString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
