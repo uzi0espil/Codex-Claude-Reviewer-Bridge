@@ -53,26 +53,27 @@ export function parseArguments(values) {
   return { options, positionals, passthrough };
 }
 
+const allowed = {
+  create: ["project-root", "project-name", "destination", "template-repository", "skip-playwright", "device-auth", "terminal"],
+  setup: ["project-root", "project-name", "skip-playwright", "terminal"],
+  login: ["device-auth"],
+  policy: ["project-root"],
+  tools: ["project-root"],
+  folders: [], permissions: [],
+  "default-mode": [],
+  notifications: [],
+  terminal: [],
+  "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery", ...browserFlags],
+  "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
+  "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree", ...browserFlags],
+  ensure: [], pairs: [], doctor: ["feature"], stop: [], update: ["ref"], report: ["feature", "full"],
+  watch: ["feature", "json", "until"],
+  "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
+  lock: ["feature", "holder", "mode", "ttl", "lease-id", "wait", "json"]
+};
+
 export function validateCommandArguments(command, options, passthrough) {
-  const allowed = {
-    create: ["project-root", "project-name", "destination", "template-repository", "skip-playwright", "device-auth", "terminal"],
-    setup: ["project-root", "project-name", "skip-playwright", "terminal"],
-    login: ["device-auth"],
-    policy: ["project-root"],
-    tools: ["project-root"],
-    folders: [], permissions: [],
-    "default-mode": [],
-    notifications: [],
-    terminal: [],
-    "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery", ...browserFlags],
-    "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
-    "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree", ...browserFlags],
-    ensure: [], pairs: [], doctor: ["feature"], stop: [], update: ["ref"], report: ["feature", "full"],
-    watch: ["feature", "json", "until"],
-    "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
-    lock: ["feature", "holder", "mode", "ttl", "lease-id", "wait", "json"]
-  };
-  if (!Object.hasOwn(allowed, command)) throw new Error(`Unknown command: ${command}`);
+  if (!Object.hasOwn(allowed, command)) throw new Error(`Unknown command: ${command}. Run reviewer --help for commands.`);
   for (const name of Object.keys(options)) {
     if (!allowed[command].includes(name)) throw new Error(`--${name} is not valid for ${command}.`);
   }
@@ -1410,23 +1411,68 @@ async function create(options) {
   run(process.execPath, [targetCli, "tools"], { cwd: destination });
 }
 
-function usage() {
-  console.log("Worktrees: start-pair --with-worktree (alias --wt) reuses --feature as the worktree name; --worktree <name> overrides it.");
-  console.log("Folder/tool access: folders <list|add|remove> [path ...]; tools --project-root <registered folder>; permissions");
-  console.log("Terminals: create/setup/start-pair --terminal <auto|herdr|print> (herder is an alias); terminal [auto|herdr|print] shows or saves the instance default. Herdr uses hc on PATH.");
-  console.log("Diagnostics: doctor [--feature <name>] checks local setup, broker health, and optional pair status.");
-  console.log("Pair monitoring: watch --feature <name> [--json] [--until <match,...>]; review-options --feature <name> [--interim <skip|review>] [--delivery next-prompt] [--idle-minutes <minutes>] [--interim-stall-skips <count>] [--interim-stall-minutes <minutes>]");
-  console.log("Pair Playwright options: start-pair --feature <name> [--browser-host <private DNS name>] [--browser-spki <SHA-256 base64>] [--clear-browser-options]");
-  console.log("Work leases: lock acquire|run <name> --feature <name> --mode shared|exclusive [--ttl <minutes>] [--wait]; lock run <name> --holder solo:<name> [--mode shared|exclusive] [--ttl <minutes>] [--wait] -- <command>; lock release <name> --feature <name>|--holder solo:<name> --lease-id <id>; lock status [--json]");
-  console.log("Automatic queued revisions (preview): start-pair --feature <name> --auto-delivery.");
-  console.log(`Usage: reviewer <command> [options] [-- tool arguments]\n\nCommands:\n  create          Clone and initialize an isolated reviewer\n  setup           Install, test, bind, and scan this reviewer\n  login           Authenticate its isolated Codex home\n  policy          Create or refresh the private review policy\n  tools           Detect and curate private application review tools\n  default-mode    Set the mode inherited by new workstreams\n  notifications   Enable or disable desktop notifications\n  start-pair      Open paired Claude and Codex terminals [--worktree <name>]\n  start-coder     Run the paired Claude session\n  start-reviewer  Run the paired or standalone Codex session\n  ensure          Ensure the background bridge is running\n  pairs           List feature pairs and reviewer connection states\n  report          Print the live checkpoint report [--full]\n  stop            Gracefully stop the background bridge\n  update          Fast-forward and reconfigure this reviewer`);
+
+const help = {
+  create: ["Clone and initialize a reviewer", "--project-root <path>", "--project-root ../app --terminal print"],
+  setup: ["Install, test, bind and scan this reviewer", "--project-root <path>", "--project-root ../app"],
+  login: ["Authenticate the isolated Codex home", "", "--device-auth"],
+  policy: ["Create or refresh private policy", "[-- Codex arguments]", ""],
+  tools: ["Detect and curate validation tools", "[-- Codex arguments]", "--project-root ../app"],
+  folders: ["Manage registered folders", "<list|add|remove> [path ...]", "list"],
+  permissions: ["Show reviewer permissions", "", ""],
+  "default-mode": ["Set the default for new workstreams", "<off|manual|auto>", "manual"],
+  notifications: ["Toggle desktop notifications", "<on|off>", "on"],
+  terminal: ["Show or save the terminal default", "[auto|herdr|print]", "print", "Herdr requires hc on PATH. The alias herder is accepted."],
+  "start-pair": ["Open paired Claude and Codex terminals", "--feature <name> [-- Claude arguments]", "--feature api --wt",
+    "--wt aliases --with-worktree and uses the feature name unless --worktree overrides it. --auto-delivery is opt-in. Clear browser options separately from setting a host or SPKI pin."],
+  "start-coder": ["Run the paired Claude session", "--feature <name> [-- Claude arguments]", "--feature api"],
+  "start-reviewer": ["Run paired or standalone Codex", "[-- Codex arguments]", "--feature api"],
+  ensure: ["Ensure the broker is running", "", ""],
+  pairs: ["List stored pairs and connection states", "", ""],
+  doctor: ["Check local setup and broker health", "[--feature <name>]", "--feature api", "Omit the feature to skip pair checks."],
+  report: ["Print this broker session's checkpoint report", "--feature <name>", "--feature api", "Handoffs are hidden unless --full is supplied."],
+  watch: ["Stream pair activity", "--feature <name>", "--feature api --until pass,needs_user",
+    "By default watch continues indefinitely. Comma-separated --until matches: " + watchMatches.join(", ")],
+  "review-options": ["Inspect or change pair settings", "--feature <name>", "--feature api --interim review"],
+  lock: ["Manage work leases", "<acquire|run|release|status> [name]", "status --json",
+    "Acquire or run with --feature <name> --mode shared|exclusive. For solo runs use --holder solo:<name> (default shared). Append -- <command> for run. Release with the owner and --lease-id."],
+  stop: ["Gracefully stop the broker", "", ""],
+  update: ["Fast-forward and reconfigure this reviewer", "", ""]
+};
+
+const choices = { terminal: "auto|herdr|print", interim: "skip|review", delivery: "next-prompt", mode: "shared|exclusive" };
+
+export function usage(command) {
+  if (!command) return [
+    "Usage: reviewer <command> [options] [-- tool arguments]", "", "Commands:",
+    ...Object.entries(help).map(([name, [description]]) => "  " + name.padEnd(17) + description),
+    "", "Run reviewer <command> --help for options and examples."
+  ].join("\n");
+  validateCommandArguments(command, {}, []);
+  const [description, syntax, example, note] = help[command];
+  const options = allowed[command].map(name =>
+    "--" + name + (booleanNames.has(name) ? "" : " <" + (choices[name] ?? name) + ">"));
+  return [
+    description, ("Usage: reviewer " + command + " " + syntax).trimEnd(),
+    ...(options.length ? ["Options:", ...options.map(option => "  " + option)] : []),
+    ...(note ? [note] : []), ("Example: reviewer " + command + " " + example).trimEnd()
+  ].join("\n");
 }
 
 export async function main(argv = process.argv.slice(2)) {
   const command = argv[0];
-  if (!command || command === "help" || command === "--help") return usage();
-  const { options, positionals, passthrough } = parseArguments(argv.slice(1));
-  validateCommandArguments(command, options, passthrough);
+  if (!command || command === "help" || command === "--help") return console.log(usage(command === "help" ? argv[1] : undefined));
+  const delimiter = argv.indexOf("--");
+  if (argv.slice(1, delimiter < 0 ? argv.length : delimiter).includes("--help")) return console.log(usage(command));
+  let parsed;
+  try {
+    parsed = parseArguments(argv.slice(1));
+    validateCommandArguments(command, parsed.options, parsed.passthrough);
+  } catch (error) {
+    if (Object.hasOwn(allowed, command)) error.message += " Run reviewer " + command + " --help for options.";
+    throw error;
+  }
+  const { options, positionals, passthrough } = parsed;
   if (command === "default-mode") return setDefaultMode(positionals);
   if (command === "notifications") return setNotifications(positionals);
   if (command === "terminal") return setTerminal(positionals);

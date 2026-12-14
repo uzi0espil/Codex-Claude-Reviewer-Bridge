@@ -4,6 +4,10 @@ The bridge keeps one Claude session and one persistent Codex thread paired to a
 feature name. Use one feature name for one task, and create a new name for
 unrelated work in the same application.
 
+## CLI help
+
+Use `just reviewer -- help` to list commands and `just reviewer -- watch --help` for command options and examples.
+
 ## The normal review loop
 
 1. Give Claude the product or implementation task.
