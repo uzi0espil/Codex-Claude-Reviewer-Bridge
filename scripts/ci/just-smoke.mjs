@@ -65,12 +65,18 @@ try {
     ["notifications", "off"],
   );
   assert.deepEqual(invoke(["terminal", "herdr"]), ["terminal", "herdr"]);
+  assert.deepEqual(invoke(["pairs", "--json"]), ["pairs", "--json"]);
+  assert.deepEqual(invoke(["doctor", "--json"]), ["doctor", "--json"]);
+  assert.deepEqual(invoke(["doctor", "api", "--json"]), ["doctor", "--feature", "api", "--json"]);
   assert.deepEqual(invoke(["pairs"]), ["pairs"]);
   assert.deepEqual(invoke(["doctor"]), ["doctor"]);
   assert.deepEqual(invoke(["doctor", "feature name"]), ["doctor", "--feature", "feature name"]);
   assert.deepEqual(invoke(["doctor", "missing feature"], 1), ["doctor", "--feature", "missing feature"]);
   assert.deepEqual(invoke(["lock", "run", "machine-load", "--feature", "feature name", "--mode", "exclusive", "--", "node", "a b.mjs"]),
     ["lock", "run", "machine-load", "--feature", "feature name", "--mode", "exclusive", "--", "node", "a b.mjs"]);
+  assert.deepEqual(invoke(["report"]), ["report"]);
+  assert.deepEqual(invoke(["watch", "--until", "pass"]), ["watch", "--until", "pass"]);
+  assert.deepEqual(invoke(["review-options", "--interim", "skip"]), ["review-options", "--interim", "skip"]);
   assert.deepEqual(invoke(["watch", "feature name", "--json", "--until", "paused"]),
     ["watch", "--feature", "feature name", "--json", "--until", "paused"]);
   assert.deepEqual(invoke(["review-options", "feature name", "--interim", "skip"]),

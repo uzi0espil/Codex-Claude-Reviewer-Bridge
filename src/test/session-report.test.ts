@@ -114,3 +114,18 @@ test("session reports show live pending and superseded checkpoints without leaki
   assert.match(secondReport, /No checkpoints have been created/);
   assert.doesNotMatch(secondReport, /checkpoint-1|checkpoint-2/);
 });
+
+test("JSON reports omit private text by default and isolate features", () => {
+  const ledger = new SessionReportLedger();
+  ledger.start(pair("one", "manual"), checkpoint("first", 1, "private handoff"));
+  ledger.complete("one", "first", "private review", { status: "waiting-user", note: "private note" });
+  ledger.start(pair("two", "manual"), checkpoint("second", 1, "other pair"));
+  const summary = ledger.snapshot("one", false, "private request");
+  assert.doesNotMatch(JSON.stringify(summary), /private|other pair/);
+  assert.equal(summary.checkpoints.length, 1);
+  assert.equal(summary.checkpoints[0]?.status, "waiting-user");
+  const full = ledger.snapshot("one", true, "private request");
+  assert.equal(full.initialRequest, "private request");
+  assert.equal(full.checkpoints[0]?.claudeMessage, "private handoff");
+  assert.equal(full.checkpoints[0]?.codexResponse, "private review");
+});
