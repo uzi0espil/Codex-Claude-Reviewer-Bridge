@@ -8,6 +8,10 @@ unrelated work in the same application.
 
 Use `just reviewer -- help` to list commands and `just reviewer -- watch --help` for command options and examples.
 
+In a terminal, omit the feature from `just report`, `just watch` or
+`just review-options --interim skip` to select a pair with Up/Down and Enter.
+Esc or Ctrl+C cancels. Scripts, redirected output and JSON require a feature.
+
 ## The normal review loop
 
 1. Give Claude the product or implementation task.

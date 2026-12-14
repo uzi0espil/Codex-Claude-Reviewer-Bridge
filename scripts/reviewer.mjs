@@ -8,6 +8,8 @@ import process from "node:process";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
+import { on } from "node:events";
+import { emitKeypressEvents, moveCursor, clearScreenDown, cursorTo } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -647,6 +649,53 @@ async function withSessionLock(feature, role, start) {
   const generation = randomUUID();
   const release = acquireSessionLock(feature, role, runtimeDirectory, generation);
   try { return await start(generation); } finally { release(); }
+}
+
+const selectable = new Set(["report", "watch", "review-options"]);
+
+export async function pickFeature(pairs, input = process.stdin, output = process.stderr) {
+  if (!pairs.length) throw new Error("No stored pairs. Start one with just pair <feature>.");
+  const pageSize = Math.max(1, Math.min(10, (output.rows || 24) - 3));
+  let selected = 0;
+  let drawn = 0;
+  function clear() {
+    cursorTo(output, 0);
+    if (drawn) moveCursor(output, 0, -drawn);
+    clearScreenDown(output);
+    drawn = 0;
+  }
+  function draw() {
+    clear();
+    const first = Math.floor(selected / pageSize) * pageSize;
+    for (let i = first; i < Math.min(first + pageSize, pairs.length); i++) {
+      const { feature, mode, activity, status } = pairs[i];
+      const row = (i === selected ? "> " : "  ") + feature + "  " + mode + "/" + activity + "  " + status;
+      output.write(row.replace(/[\x00-\x1f\x7f-\x9f]/g, "?").slice(0, Math.max(1, (output.columns || 80) - 1)) + "\n");
+      drawn++;
+    }
+  }
+
+  const raw = input.isRaw;
+  const flowing = input.readableFlowing;
+  try {
+    output.write("Select a workstream (Up/Down, Enter, Esc to cancel)\n");
+    emitKeypressEvents(input);
+    input.setRawMode(true);
+    draw();
+    const keys = on(input, "keypress", { close: ["end", "close"] });
+    input.resume();
+    for await (const [, key] of keys) {
+      if (key?.name === "escape" || (key?.ctrl && key.name === "c")) return;
+      if (key?.name === "return" || key?.name === "enter") return pairs[selected].feature;
+      if (key?.name !== "up" && key?.name !== "down") continue;
+      selected = (selected + (key.name === "up" ? -1 : 1) + pairs.length) % pairs.length;
+      draw();
+    }
+  } finally {
+    input.setRawMode(Boolean(raw));
+    if (!flowing) input.pause();
+    clear();
+  }
 }
 
 async function listPairs(options) {
@@ -1475,10 +1524,10 @@ const help = {
   ensure: ["Ensure the broker is running", "", ""],
   pairs: ["List stored pairs and connection states", "", ""],
   doctor: ["Check local setup and broker health", "[--feature <name>]", "--feature api", "Omit the feature to skip pair checks."],
-  report: ["Print this broker session's checkpoint report", "--feature <name>", "--feature api", "Handoffs are hidden unless --full is supplied."],
-  watch: ["Stream pair activity", "--feature <name>", "--feature api --until pass,needs_user",
+  report: ["Print this broker session's checkpoint report", "[--feature <name>]", "--feature api", "Handoffs are hidden unless --full is supplied."],
+  watch: ["Stream pair activity", "[--feature <name>]", "--feature api --until pass,needs_user",
     "By default watch continues indefinitely. Comma-separated --until matches: " + watchMatches.join(", ")],
-  "review-options": ["Change pair settings", "--feature <name>", "--feature api --interim review"],
+  "review-options": ["Change pair settings", "[--feature <name>]", "--feature api --interim review"],
   lock: ["Manage work leases", "<acquire|run|release|status> [name]", "status --json",
     "Acquire or run with --feature <name> --mode shared|exclusive. For solo runs use --holder solo:<name> (default shared). Append -- <command> for run. Release with the owner and --lease-id."],
   stop: ["Gracefully stop the broker", "", ""],
@@ -1500,6 +1549,7 @@ export function usage(command) {
   return [
     description, ("Usage: reviewer " + command + " " + syntax).trimEnd(),
     ...(options.length ? ["Options:", ...options.map(option => "  " + option)] : []),
+    ...(selectable.has(command) ? ["Omit --feature to select a pair in interactive text mode."] : []),
     ...(note ? [note] : []), ("Example: reviewer " + command + " " + example).trimEnd()
   ].join("\n");
 }
@@ -1540,6 +1590,14 @@ export async function main(argv = process.argv.slice(2)) {
   if (command === "doctor") {
     if (!await doctor(options)) process.exitCode = 1;
     return;
+  }
+  if (selectable.has(command) && options.feature === undefined) {
+    if (options.json || !process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) {
+      throw new Error("--feature is required outside interactive text mode.");
+    }
+    if (!await endpointHealth()) throw new Error("The review bridge is not running. Start it with 'just server'.");
+    options.feature = await pickFeature(await bridgeRequest("/pairs"));
+    if (!options.feature) return;
   }
   if (command === "report") return report(options);
   if (command === "watch") return watch(options);
