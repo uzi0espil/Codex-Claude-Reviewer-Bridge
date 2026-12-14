@@ -1,4 +1,5 @@
 import { stopLeaseProcessGroup } from "../../dist/work-lease-client.js";
+import { text } from "node:stream/consumers";
 import { PassThrough } from "node:stream";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -811,7 +812,8 @@ test("pair picker navigates, cancels and restores terminal state", async () => {
     assert.equal(input.isRaw, false);
     assert.equal(input.isPaused(), true);
     assert.equal(input.listenerCount("keypress"), 0);
-    assert.match(output.read().toString(), /alpha  manual\/active  idle/);
+    output.end();
+    assert.match(await text(output), /alpha  manual\/active  idle/);
   }
 });
 
