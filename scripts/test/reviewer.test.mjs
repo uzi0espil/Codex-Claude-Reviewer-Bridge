@@ -15,6 +15,7 @@ import {
   claudeSettings,
   codexConfig,
   doctor,
+  usage,
   folderToolId,
   syncPermissionConfig,
   parseArguments,
@@ -763,4 +764,19 @@ test("update fast-forwards an instance and reruns the updated setup", () => {
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
+});
+
+test("each listed command has validated help and an example", () => {
+  for (const [, name] of usage().matchAll(/^  ([a-z-]+) /gm)) {
+    assert.ok(usage(name).includes("Example: reviewer " + name));
+  }
+  assert.match(usage("watch"), /needs_user/);
+  assert.throws(() => usage("unknown"), /reviewer --help/);
+  assert.deepEqual(parseArguments(["--", "--help"]).passthrough, ["--help"]);
+});
+
+test("command help runs before command side effects", () => {
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("../reviewer.mjs", import.meta.url)), "start-pair", "--help"], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /--browser-host/);
 });
