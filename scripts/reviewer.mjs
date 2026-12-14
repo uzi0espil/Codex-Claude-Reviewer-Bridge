@@ -8,6 +8,8 @@ import process from "node:process";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
+import { on } from "node:events";
+import { emitKeypressEvents, moveCursor, clearScreenDown, cursorTo } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -53,26 +55,27 @@ export function parseArguments(values) {
   return { options, positionals, passthrough };
 }
 
+const allowed = {
+  create: ["project-root", "project-name", "destination", "template-repository", "skip-playwright", "device-auth", "terminal"],
+  setup: ["project-root", "project-name", "skip-playwright", "terminal"],
+  login: ["device-auth"],
+  policy: ["project-root"],
+  tools: ["project-root"],
+  folders: [], permissions: [],
+  "default-mode": [],
+  notifications: [],
+  terminal: [],
+  "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery", ...browserFlags],
+  "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
+  "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree", ...browserFlags],
+  ensure: [], pairs: ["json"], doctor: ["feature", "json"], stop: [], update: ["ref"], report: ["feature", "full", "json"],
+  watch: ["feature", "json", "until"],
+  "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
+  lock: ["feature", "holder", "mode", "ttl", "lease-id", "wait", "json"]
+};
+
 export function validateCommandArguments(command, options, passthrough) {
-  const allowed = {
-    create: ["project-root", "project-name", "destination", "template-repository", "skip-playwright", "device-auth", "terminal"],
-    setup: ["project-root", "project-name", "skip-playwright", "terminal"],
-    login: ["device-auth"],
-    policy: ["project-root"],
-    tools: ["project-root"],
-    folders: [], permissions: [],
-    "default-mode": [],
-    notifications: [],
-    terminal: [],
-    "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery", ...browserFlags],
-    "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
-    "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree", ...browserFlags],
-    ensure: [], pairs: [], doctor: ["feature"], stop: [], update: ["ref"], report: ["feature", "full"],
-    watch: ["feature", "json", "until"],
-    "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
-    lock: ["feature", "holder", "mode", "ttl", "lease-id", "wait", "json"]
-  };
-  if (!Object.hasOwn(allowed, command)) throw new Error(`Unknown command: ${command}`);
+  if (!Object.hasOwn(allowed, command)) throw new Error(`Unknown command: ${command}. Run reviewer --help for commands.`);
   for (const name of Object.keys(options)) {
     if (!allowed[command].includes(name)) throw new Error(`--${name} is not valid for ${command}.`);
   }
@@ -264,17 +267,25 @@ function diagnosticPathExists(file, directory = false) {
   }
 }
 
-export async function doctor({ feature } = {}, {
+export function pairSummary(pair) {
+  const { feature, mode, activity, status, reviewerConnected, projectRoot } = pair;
+  return { feature, mode, activity, status, reviewerConnected, projectRoot,
+    pendingCheckpoint: pair.pending?.id ?? null,
+    feedbackQueued: Boolean(pair.queuedClaudeContext || pair.explicitClaudeMessage) };
+}
+
+export async function doctor({ feature, json } = {}, {
   root = reviewerRoot, findCommand = resolveCommand, write = console.log
 } = {}) {
   if (feature !== undefined && !feature.trim()) throw new Error("--feature requires a name.");
   const setupHint = `Run ${platformExample('setup --project-root "<project-directory>"')}.`;
   const startHint = `Run 'just server' or '${platformExample("ensure")}'.`;
-  let nextStep;
+  const checks = [];
+  let summary;
   const check = (label, ok, detail, hint) => {
-    write(`[${ok ? "OK" : "FAIL"}] ${label}${detail ? ` (${detail})` : ""}`);
-    if (!ok) nextStep ??= hint;
+    checks.push({ label, status: ok ? "OK" : "FAIL", detail, hint: ok ? undefined : hint });
   };
+  const warn = (label, hint) => checks.push({ label, status: "WARN", hint });
 
   for (const command of ["git", "node", "npm", "claude", "codex"]) {
     const found = Boolean(findCommand(command));
@@ -298,12 +309,23 @@ export async function doctor({ feature } = {}, {
     check("Bound project directory", projectExists, projectExists ? projectRoot : "missing or inaccessible",
       "Restore access to the project directory configured in bridge.local.json.");
   } else {
-    write("[SKIP] Bound project directory (requires reviewer configuration)");
+    checks.push({ label: "Bound project directory", status: "SKIP", detail: "requires reviewer configuration" });
   }
   check("Broker build", diagnosticPathExists(path.join(root, "dist", "broker.js")), undefined, setupHint);
   check("Claude hook settings", diagnosticPathExists(path.join(root, "claude-bridge.settings.json")), undefined, setupHint);
 
   let endpoint;
+  if (!diagnosticPathExists(path.join(root, "review-policy.local.md"))) {
+    warn("No local policy", "Use $bridge-init-policy to customize reviews.");
+  }
+  if (!diagnosticPathExists(path.join(root, "review-tools.local.json"))) {
+    warn("No local tools manifest", "Use $bridge-init-tools to review optional validation tools.");
+  }
+  try {
+    if (fs.statSync(path.join(root, "src", "broker.ts")).mtimeMs > fs.statSync(path.join(root, "dist", "broker.js")).mtimeMs) {
+      warn("Broker source newer than build", "Run npm run build before the next broker start.");
+    }
+  } catch { /* Missing build is reported above. Source is optional. */ }
   let brokerProblem;
   try {
     endpoint = readJson(path.join(root, "runtime", "endpoint.json"));
@@ -323,7 +345,7 @@ export async function doctor({ feature } = {}, {
     `${startHint} If startup fails, check runtime/bridge.log.`);
 
   if (feature !== undefined && brokerProblem) {
-    write("[SKIP] Pair status (requires a reachable broker)");
+    checks.push({ label: "Pair status", status: "SKIP", detail: "requires a reachable broker" });
   } else if (feature !== undefined) {
     try {
       const pair = await bridgeRequestAt(endpoint, "/status", { feature }, AbortSignal.timeout(2000));
@@ -331,10 +353,13 @@ export async function doctor({ feature } = {}, {
         throw new Error("Invalid pair status");
       }
       check("Pair status", true);
-      write(`  Mode: ${pair.mode}${pair.activity ? ` (${pair.activity})` : ""} | Status: ${pair.status}`);
-      write(`  Reviewer: ${pair.reviewerConnected ? "connected" : "disconnected"}`);
-      write(`  Pending checkpoint: ${pair.pending?.id ?? "none"}`);
-      write(`  Queued feedback: ${pair.queuedClaudeContext || pair.explicitClaudeMessage ? "yes" : "no"}`);
+      summary = pairSummary({ ...pair, feature });
+      if (!pair.reviewerConnected) warn("Reviewer disconnected", "Reconnect the paired Codex reviewer.");
+      if (pair.activity === "standby") warn("Standby", "Use $bridge-resume when ready.");
+      if (pair.status === "waiting-user" && pair.pending) {
+        warn("Awaiting approval", "Inspect the review in Codex before choosing $bridge-publish or $bridge-cancel.");
+      }
+      if (summary.feedbackQueued) warn("Feedback queued", "Check $bridge-status for delivery details.");
     } catch (error) {
       if (error.status === 404) {
         check("Pair status", false, "unknown feature", `Run 'just pairs' or '${platformExample("pairs")}' to list feature names.`);
@@ -343,8 +368,23 @@ export async function doctor({ feature } = {}, {
       }
     }
   }
-  if (nextStep) write(`Next step: ${nextStep}`);
-  return !nextStep;
+  const failures = checks.filter(item => item.status === "FAIL");
+  const healthy = !failures.length;
+  if (json) {
+    write(JSON.stringify({ healthy, checks, pair: summary }));
+  } else {
+    for (const { status, label, detail, hint } of checks) {
+      write(`[${status}] ${label}${detail ? " (" + detail + ")" : ""}${status === "WARN" ? " - " + hint : ""}`);
+    }
+    if (summary) {
+      write(`  Mode: ${summary.mode}${summary.activity ? " (" + summary.activity + ")" : ""} | Status: ${summary.status}`);
+      write("  Reviewer: " + (summary.reviewerConnected ? "connected" : "disconnected"));
+      write("  Pending checkpoint: " + (summary.pendingCheckpoint ?? "none"));
+      write("  Queued feedback: " + (summary.feedbackQueued ? "yes" : "no"));
+    }
+    for (const hint of new Set(failures.map(item => item.hint))) write("Next step: " + hint);
+  }
+  return healthy;
 }
 
 export async function readSessionReport(feature, full = false, request = bridgeRequest) {
@@ -357,7 +397,14 @@ async function report(options) {
   if (!await endpointHealth()) {
     throw new Error("The review bridge is not running; session reports are available only while the server is running.");
   }
-  process.stdout.write(await readSessionReport(requireOption(options, "feature"), options.full === true));
+  const feature = requireOption(options, "feature");
+  const full = options.full === true;
+  if (options.json) {
+    const result = await bridgeRequest("/report", { feature, full, json: true });
+    if (!Array.isArray(result.checkpoints)) throw new Error("Restart the updated broker for JSON reports.");
+    return console.log(JSON.stringify(result));
+  }
+  process.stdout.write(await readSessionReport(feature, full));
 }
 
 const watchStates = [
@@ -604,9 +651,57 @@ async function withSessionLock(feature, role, start) {
   try { return await start(generation); } finally { release(); }
 }
 
-async function listPairs() {
+const selectable = new Set(["report", "watch", "review-options"]);
+
+export async function pickFeature(pairs, input = process.stdin, output = process.stderr) {
+  if (!pairs.length) throw new Error("No stored pairs. Start one with just pair <feature>.");
+  const pageSize = Math.max(1, Math.min(10, (output.rows || 24) - 3));
+  let selected = 0;
+  let drawn = 0;
+  function clear() {
+    cursorTo(output, 0);
+    if (drawn) moveCursor(output, 0, -drawn);
+    clearScreenDown(output);
+    drawn = 0;
+  }
+  function draw() {
+    clear();
+    const first = Math.floor(selected / pageSize) * pageSize;
+    for (let i = first; i < Math.min(first + pageSize, pairs.length); i++) {
+      const { feature, mode, activity, status } = pairs[i];
+      const row = (i === selected ? "> " : "  ") + feature + "  " + mode + "/" + activity + "  " + status;
+      output.write(row.replace(/[\x00-\x1f\x7f-\x9f]/g, "?").slice(0, Math.max(1, (output.columns || 80) - 1)) + "\n");
+      drawn++;
+    }
+  }
+
+  const raw = input.isRaw;
+  const flowing = input.readableFlowing;
+  try {
+    output.write("Select a workstream (Up/Down, Enter, Esc to cancel)\n");
+    emitKeypressEvents(input);
+    input.setRawMode(true);
+    draw();
+    const keys = on(input, "keypress", { close: ["end", "close"] });
+    input.resume();
+    for await (const [, key] of keys) {
+      if (key?.name === "escape" || (key?.ctrl && key.name === "c")) return;
+      if (key?.name === "return" || key?.name === "enter") return pairs[selected].feature;
+      if (key?.name !== "up" && key?.name !== "down") continue;
+      selected = (selected + (key.name === "up" ? -1 : 1) + pairs.length) % pairs.length;
+      draw();
+    }
+  } finally {
+    input.setRawMode(Boolean(raw));
+    if (!flowing) input.pause();
+    clear();
+  }
+}
+
+async function listPairs(options) {
   if (!await endpointHealth()) throw new Error("The review bridge is not running. Start it with 'just server'.");
   const pairs = await bridgeRequest("/pairs");
+  if (options.json) return console.log(JSON.stringify(pairs.map(pairSummary)));
   const endpoint = readJson(endpointPath);
   if (endpoint.herdrTerminal) console.log(`Shared server: ${endpoint.herdrTerminal} (review-bridge), PID ${endpoint.pid}`);
   if (!pairs.length) return console.log("No stored feature pairs.");
@@ -1410,23 +1505,69 @@ async function create(options) {
   run(process.execPath, [targetCli, "tools"], { cwd: destination });
 }
 
-function usage() {
-  console.log("Worktrees: start-pair --with-worktree (alias --wt) reuses --feature as the worktree name; --worktree <name> overrides it.");
-  console.log("Folder/tool access: folders <list|add|remove> [path ...]; tools --project-root <registered folder>; permissions");
-  console.log("Terminals: create/setup/start-pair --terminal <auto|herdr|print> (herder is an alias); terminal [auto|herdr|print] shows or saves the instance default. Herdr uses hc on PATH.");
-  console.log("Diagnostics: doctor [--feature <name>] checks local setup, broker health, and optional pair status.");
-  console.log("Pair monitoring: watch --feature <name> [--json] [--until <match,...>]; review-options --feature <name> [--interim <skip|review>] [--delivery next-prompt] [--idle-minutes <minutes>] [--interim-stall-skips <count>] [--interim-stall-minutes <minutes>]");
-  console.log("Pair Playwright options: start-pair --feature <name> [--browser-host <private DNS name>] [--browser-spki <SHA-256 base64>] [--clear-browser-options]");
-  console.log("Work leases: lock acquire|run <name> --feature <name> --mode shared|exclusive [--ttl <minutes>] [--wait]; lock run <name> --holder solo:<name> [--mode shared|exclusive] [--ttl <minutes>] [--wait] -- <command>; lock release <name> --feature <name>|--holder solo:<name> --lease-id <id>; lock status [--json]");
-  console.log("Automatic queued revisions (preview): start-pair --feature <name> --auto-delivery.");
-  console.log(`Usage: reviewer <command> [options] [-- tool arguments]\n\nCommands:\n  create          Clone and initialize an isolated reviewer\n  setup           Install, test, bind, and scan this reviewer\n  login           Authenticate its isolated Codex home\n  policy          Create or refresh the private review policy\n  tools           Detect and curate private application review tools\n  default-mode    Set the mode inherited by new workstreams\n  notifications   Enable or disable desktop notifications\n  start-pair      Open paired Claude and Codex terminals [--worktree <name>]\n  start-coder     Run the paired Claude session\n  start-reviewer  Run the paired or standalone Codex session\n  ensure          Ensure the background bridge is running\n  pairs           List feature pairs and reviewer connection states\n  report          Print the live checkpoint report [--full]\n  stop            Gracefully stop the background bridge\n  update          Fast-forward and reconfigure this reviewer`);
+
+const help = {
+  create: ["Clone and initialize a reviewer", "--project-root <path>", "--project-root ../app --terminal print"],
+  setup: ["Install, test, bind and scan this reviewer", "--project-root <path>", "--project-root ../app"],
+  login: ["Authenticate the isolated Codex home", "", "--device-auth"],
+  policy: ["Create or refresh private policy", "[-- Codex arguments]", ""],
+  tools: ["Detect and curate validation tools", "[-- Codex arguments]", "--project-root ../app"],
+  folders: ["Manage registered folders", "<list|add|remove> [path ...]", "list"],
+  permissions: ["Show reviewer permissions", "", ""],
+  "default-mode": ["Set the default for new workstreams", "<off|manual|auto>", "manual"],
+  notifications: ["Toggle desktop notifications", "<on|off>", "on"],
+  terminal: ["Show or save the terminal default", "[auto|herdr|print]", "print", "Herdr requires hc on PATH. The alias herder is accepted."],
+  "start-pair": ["Open paired Claude and Codex terminals", "--feature <name> [-- Claude arguments]", "--feature api --wt",
+    "--wt aliases --with-worktree and uses the feature name unless --worktree overrides it. --auto-delivery is opt-in. Clear browser options separately from setting a host or SPKI pin."],
+  "start-coder": ["Run the paired Claude session", "--feature <name> [-- Claude arguments]", "--feature api"],
+  "start-reviewer": ["Run paired or standalone Codex", "[-- Codex arguments]", "--feature api"],
+  ensure: ["Ensure the broker is running", "", ""],
+  pairs: ["List stored pairs and connection states", "", ""],
+  doctor: ["Check local setup and broker health", "[--feature <name>]", "--feature api", "Omit the feature to skip pair checks."],
+  report: ["Print this broker session's checkpoint report", "[--feature <name>]", "--feature api", "Handoffs are hidden unless --full is supplied."],
+  watch: ["Stream pair activity", "[--feature <name>]", "--feature api --until pass,needs_user",
+    "By default watch continues indefinitely. Comma-separated --until matches: " + watchMatches.join(", ")],
+  "review-options": ["Change pair settings", "[--feature <name>]", "--feature api --interim review"],
+  lock: ["Manage work leases", "<acquire|run|release|status> [name]", "status --json",
+    "Acquire or run with --feature <name> --mode shared|exclusive. For solo runs use --holder solo:<name> (default shared). Append -- <command> for run. Release with the owner and --lease-id."],
+  stop: ["Gracefully stop the broker", "", ""],
+  update: ["Fast-forward and reconfigure this reviewer", "", ""]
+};
+
+const choices = { terminal: "auto|herdr|print", interim: "skip|review", delivery: "next-prompt", mode: "shared|exclusive" };
+
+export function usage(command) {
+  if (!command) return [
+    "Usage: reviewer <command> [options] [-- tool arguments]", "", "Commands:",
+    ...Object.entries(help).map(([name, [description]]) => "  " + name.padEnd(17) + description),
+    "", "Run reviewer <command> --help for options and examples."
+  ].join("\n");
+  validateCommandArguments(command, {}, []);
+  const [description, syntax, example, note] = help[command];
+  const options = allowed[command].map(name =>
+    "--" + name + (booleanNames.has(name) ? "" : " <" + (choices[name] ?? name) + ">"));
+  return [
+    description, ("Usage: reviewer " + command + " " + syntax).trimEnd(),
+    ...(options.length ? ["Options:", ...options.map(option => "  " + option)] : []),
+    ...(selectable.has(command) ? ["Omit --feature to select a pair in interactive text mode."] : []),
+    ...(note ? [note] : []), ("Example: reviewer " + command + " " + example).trimEnd()
+  ].join("\n");
 }
 
 export async function main(argv = process.argv.slice(2)) {
   const command = argv[0];
-  if (!command || command === "help" || command === "--help") return usage();
-  const { options, positionals, passthrough } = parseArguments(argv.slice(1));
-  validateCommandArguments(command, options, passthrough);
+  if (!command || command === "help" || command === "--help") return console.log(usage(command === "help" ? argv[1] : undefined));
+  const delimiter = argv.indexOf("--");
+  if (argv.slice(1, delimiter < 0 ? argv.length : delimiter).includes("--help")) return console.log(usage(command));
+  let parsed;
+  try {
+    parsed = parseArguments(argv.slice(1));
+    validateCommandArguments(command, parsed.options, parsed.passthrough);
+  } catch (error) {
+    if (Object.hasOwn(allowed, command)) error.message += " Run reviewer " + command + " --help for options.";
+    throw error;
+  }
+  const { options, positionals, passthrough } = parsed;
   if (command === "default-mode") return setDefaultMode(positionals);
   if (command === "notifications") return setNotifications(positionals);
   if (command === "terminal") return setTerminal(positionals);
@@ -1445,10 +1586,18 @@ export async function main(argv = process.argv.slice(2)) {
     ? withSessionLock(options.feature, "codex", () => startReviewer(options, passthrough))
     : startReviewer(options, passthrough);
   if (command === "ensure") return void await ensureBridge();
-  if (command === "pairs") return listPairs();
+  if (command === "pairs") return listPairs(options);
   if (command === "doctor") {
     if (!await doctor(options)) process.exitCode = 1;
     return;
+  }
+  if (selectable.has(command) && options.feature === undefined) {
+    if (options.json || !process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) {
+      throw new Error("--feature is required outside interactive text mode.");
+    }
+    if (!await endpointHealth()) throw new Error("The review bridge is not running. Start it with 'just server'.");
+    options.feature = await pickFeature(await bridgeRequest("/pairs"));
+    if (!options.feature) return;
   }
   if (command === "report") return report(options);
   if (command === "watch") return watch(options);
