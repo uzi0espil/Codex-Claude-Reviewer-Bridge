@@ -1,4 +1,6 @@
 import { stopLeaseProcessGroup } from "../../dist/work-lease-client.js";
+import { text } from "node:stream/consumers";
+import { PassThrough } from "node:stream";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -16,6 +18,8 @@ import {
   codexConfig,
   doctor,
   pairSummary,
+  pickFeature,
+  main,
   usage,
   folderToolId,
   syncPermissionConfig,
@@ -792,4 +796,32 @@ test("command help runs before command side effects", () => {
   const result = spawnSync(process.execPath, [fileURLToPath(new URL("../reviewer.mjs", import.meta.url)), "start-pair", "--help"], { encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /--browser-host/);
+});
+
+test("pair picker navigates, cancels and restores terminal state", async () => {
+  const pairs = ["alpha", "beta"].map(feature => ({ feature, mode: "manual", activity: "active", status: "idle" }));
+  await assert.rejects(pickFeature([]), /No stored pairs/);
+  for (const [sequence, expected] of [["\x1b[B\r", "beta"], ["\x1b[A\r", "beta"], ["\r", "alpha"], ["\x03", undefined], ["\x1b", undefined]]) {
+    const input = new PassThrough();
+    input.setRawMode = raw => { input.isRaw = raw; };
+    const output = new PassThrough();
+    const result = pickFeature(pairs, input, output);
+    assert.equal(input.isRaw, true);
+    input.write(sequence);
+    assert.equal(await result, expected);
+    assert.equal(input.isRaw, false);
+    assert.equal(input.isPaused(), true);
+    assert.equal(input.listenerCount("keypress"), 0);
+    output.end();
+    assert.match(await text(output), /alpha  manual\/active  idle/);
+  }
+});
+
+test("JSON and redirected commands never prompt for a pair", async () => {
+  await assert.rejects(main(["watch", "--json"]), /--feature is required/);
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("../reviewer.mjs", import.meta.url)), "report"],
+    { encoding: "utf8", timeout: 5000 });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /--feature is required/);
+  assert.equal(result.stdout, "");
 });

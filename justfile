@@ -54,14 +54,13 @@ function runNpm(script) {
       return runReviewer(["ensure"]);
     case "pairs":
       return runReviewer(["pairs", ...args]);
-    case "doctor":
-      return runReviewer(args[0] && !args[0].startsWith("--") ? ["doctor", "--feature", ...args] : ["doctor", ...args]);
-    case "lock":
-      return runReviewer(["lock", ...args]);
     case "report":
     case "watch":
     case "review-options":
-      return runReviewer([recipe, "--feature", args[0], ...args.slice(1)]);
+    case "doctor":
+      return runReviewer(args[0] && !args[0].startsWith("--") ? [recipe, "--feature", ...args] : [recipe, ...args]);
+    case "lock":
+      return runReviewer(["lock", ...args]);
     case "stop":
       return runReviewer(["stop"]);
     case "update":
@@ -157,17 +156,17 @@ lock *args:
 
 # Print the live checkpoint report for the current server session.
 [script("node")]
-report feature *options:
+report *options:
     {{ runner }}
 
 # Follow pair transitions across broker restarts.
 [script("node")]
-watch feature *options:
+watch *options:
     {{ runner }}
 
 # Set interim review behavior or return queued feedback to next-prompt delivery.
 [script("node")]
-review-options feature *options:
+review-options *options:
     {{ runner }}
 
 # Gracefully stop the local review bridge server.
