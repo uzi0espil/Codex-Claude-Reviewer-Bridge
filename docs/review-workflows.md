@@ -372,21 +372,14 @@ stale decisions are rejected.
 
 ## Status and recovery
 
-Run `just doctor` from the reviewer directory to check local setup and broker
-health. Add a feature name, as in `just doctor api-retry`, to see its mode,
-reviewer connection, pending checkpoint, and queued feedback. Without Just,
-use `node scripts/reviewer.mjs doctor --feature api-retry`.
+Run `just doctor [feature]` to check setup, broker health and optional pair
+state without starting agents. Failures exit 1. Warnings include recovery advice
+and preserve success. Use `$bridge-status` in Codex for routing IDs and queues.
 
-Doctor reports the first recovery step and exits with status 1 when a check
-fails or the feature is unknown. A disconnected reviewer or a checkpoint waiting
-for approval is pair status and does not change the exit code. The command can
-run while the broker is stopped and leaves the broker and both agents as they
-were.
+Add `--json` to `just doctor [feature]`, `just pairs` or `just report <feature>`
+for checks, pair summaries or checkpoint metadata. JSON reports include the
+initial request, handoffs and responses only with `--full`.
 
-Run `$bridge-status` when a review does not appear, Claude remains held, or
-routing is unclear. It reports the feature's mode, immutable session and thread
-IDs, pending checkpoint, captured off-mode handoff availability, queued question
-advice, and queued next-prompt feedback.
 
 Interrupting the active Codex review cancels only that checkpoint and releases
 Claude without publishing partial output. It resets the current automatic

@@ -1132,6 +1132,9 @@ async function route(req: IncomingMessage, res: ServerResponse, appServerUrl: st
     }
     const pair = store.get(feature);
     if (!pair) return send(res, 404, { error: "unknown feature" });
+    if (body.json === true) {
+      return send(res, 200, sessionReports.snapshot(feature, body.full === true, pair.workstreamContext ?? pair.initialPrompt));
+    }
     return send(res, 200, {
       feature,
       startedAt: sessionReports.startedAt,

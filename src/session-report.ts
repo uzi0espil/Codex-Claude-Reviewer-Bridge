@@ -144,6 +144,17 @@ export class SessionReportLedger {
     return entry;
   }
 
+  snapshot(feature: string, full = false, initialRequest?: string) {
+    const checkpoints = (this.checkpoints.get(feature) ?? []).map(entry => {
+      const { checkpointId, checkpointSequence, mode, source, status, decision, autoRound,
+        delivery, createdAt, completedAt, resolvedAt, durationMs, supersededBy } = entry;
+      return { checkpointId, checkpointSequence, mode, source, status, decision, autoRound,
+        delivery, createdAt, completedAt, resolvedAt, durationMs, supersededBy,
+        ...(full ? { claudeMessage: entry.claudeMessage, codexResponse: entry.codexResponse } : {}) };
+    });
+    return { feature, startedAt: this.startedAt, checkpoints, ...(full ? { initialRequest } : {}) };
+  }
+
   render(feature: string, displayName: string, full = false, workstreamContext?: string): string {
     const entries = this.checkpoints.get(feature) ?? [];
     const last = entries.at(-1);
