@@ -1,4 +1,6 @@
 import { stopLeaseProcessGroup } from "../../dist/work-lease-client.js";
+import { text } from "node:stream/consumers";
+import { PassThrough } from "node:stream";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -15,6 +17,10 @@ import {
   claudeSettings,
   codexConfig,
   doctor,
+  pairSummary,
+  pickFeature,
+  main,
+  usage,
   folderToolId,
   syncPermissionConfig,
   parseArguments,
@@ -56,9 +62,9 @@ test("rejects unknown CLI options", () => {
 function doctorFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-doctor-"));
   t.after(() => fs.rmSync(root, { force: true, recursive: true }));
-  const run = async (feature) => {
+  const run = async (feature, json = false) => {
     const lines = [];
-    const healthy = await doctor({ feature }, { root, findCommand: () => true, write: (line) => lines.push(line) });
+    const healthy = await doctor({ feature, json }, { root, findCommand: () => true, write: (line) => lines.push(line) });
     return { healthy, output: lines.join("\n") };
   };
   const put = (file, value) => fs.writeFileSync(path.join(root, file), JSON.stringify(value));
@@ -139,6 +145,18 @@ test("doctor checks broker and optional pair state without printing stored conte
   assert.doesNotMatch(known.output, /private (handoff|feedback|endpoint token)|Next step/);
   assert.deepEqual(requests.at(-1), {
     route: "/status", auth: `Bearer ${token}`, body: '{"feature":"feature one"}'
+  });
+  const diagnostic = await run("feature one", true);
+  assert.doesNotMatch(diagnostic.output, /private (handoff|feedback|endpoint token)/);
+  const data = JSON.parse(diagnostic.output);
+  assert.equal(data.healthy, true);
+  assert.equal(data.pair.feedbackQueued, true);
+  assert.ok(data.checks.some(item => item.status === "WARN" && item.hint.includes("$bridge-publish")));
+  assert.equal(JSON.parse((await run("unknown", true)).output).healthy, false);
+  assert.deepEqual(pairSummary({ feature: "test", pending: { id: "123", claudeMessage: "private" },
+    explicitClaudeMessage: { preview: "private" }, unrelated: "private" }), {
+    feature: "test", pendingCheckpoint: "123", feedbackQueued: true,
+    mode: undefined, activity: undefined, reviewerConnected: undefined, status: undefined, projectRoot: undefined
   });
   const unknown = await run("unknown");
   assert.equal(unknown.healthy, false);
@@ -763,4 +781,47 @@ test("update fast-forwards an instance and reruns the updated setup", () => {
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
+});
+
+test("each listed command has validated help and an example", () => {
+  for (const [, name] of usage().matchAll(/^  ([a-z-]+) /gm)) {
+    assert.ok(usage(name).includes("Example: reviewer " + name));
+  }
+  assert.match(usage("watch"), /needs_user/);
+  assert.throws(() => usage("unknown"), /reviewer --help/);
+  assert.deepEqual(parseArguments(["--", "--help"]).passthrough, ["--help"]);
+});
+
+test("command help runs before command side effects", () => {
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("../reviewer.mjs", import.meta.url)), "start-pair", "--help"], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /--browser-host/);
+});
+
+test("pair picker navigates, cancels and restores terminal state", async () => {
+  const pairs = ["alpha", "beta"].map(feature => ({ feature, mode: "manual", activity: "active", status: "idle" }));
+  await assert.rejects(pickFeature([]), /No stored pairs/);
+  for (const [sequence, expected] of [["\x1b[B\r", "beta"], ["\x1b[A\r", "beta"], ["\r", "alpha"], ["\x03", undefined], ["\x1b", undefined]]) {
+    const input = new PassThrough();
+    input.setRawMode = raw => { input.isRaw = raw; };
+    const output = new PassThrough();
+    const result = pickFeature(pairs, input, output);
+    assert.equal(input.isRaw, true);
+    input.write(sequence);
+    assert.equal(await result, expected);
+    assert.equal(input.isRaw, false);
+    assert.equal(input.isPaused(), true);
+    assert.equal(input.listenerCount("keypress"), 0);
+    output.end();
+    assert.match(await text(output), /alpha  manual\/active  idle/);
+  }
+});
+
+test("JSON and redirected commands never prompt for a pair", async () => {
+  await assert.rejects(main(["watch", "--json"]), /--feature is required/);
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("../reviewer.mjs", import.meta.url)), "report"],
+    { encoding: "utf8", timeout: 5000 });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /--feature is required/);
+  assert.equal(result.stdout, "");
 });
