@@ -53,9 +53,9 @@ function runNpm(script) {
     case "server":
       return runReviewer(["ensure"]);
     case "pairs":
-      return runReviewer(["pairs"]);
+      return runReviewer(["pairs", ...args]);
     case "doctor":
-      return runReviewer(args[0] ? ["doctor", "--feature", args[0]] : ["doctor"]);
+      return runReviewer(args[0] && !args[0].startsWith("--") ? ["doctor", "--feature", ...args] : ["doctor", ...args]);
     case "lock":
       return runReviewer(["lock", ...args]);
     case "report":
@@ -142,12 +142,12 @@ server:
 
 # List stored feature pairs and their reviewer connection state.
 [script("node")]
-pairs:
+pairs *options:
     {{ runner }}
 
 # Check local reviewer setup, broker health, and optional feature status.
 [script("node")]
-doctor feature="":
+doctor *options:
     {{ runner }}
 
 # Acquire, release, inspect, or run a command inside a named work lease.

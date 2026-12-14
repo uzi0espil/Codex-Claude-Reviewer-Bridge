@@ -15,6 +15,7 @@ import {
   claudeSettings,
   codexConfig,
   doctor,
+  pairSummary,
   usage,
   folderToolId,
   syncPermissionConfig,
@@ -57,9 +58,9 @@ test("rejects unknown CLI options", () => {
 function doctorFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-doctor-"));
   t.after(() => fs.rmSync(root, { force: true, recursive: true }));
-  const run = async (feature) => {
+  const run = async (feature, json = false) => {
     const lines = [];
-    const healthy = await doctor({ feature }, { root, findCommand: () => true, write: (line) => lines.push(line) });
+    const healthy = await doctor({ feature, json }, { root, findCommand: () => true, write: (line) => lines.push(line) });
     return { healthy, output: lines.join("\n") };
   };
   const put = (file, value) => fs.writeFileSync(path.join(root, file), JSON.stringify(value));
@@ -140,6 +141,18 @@ test("doctor checks broker and optional pair state without printing stored conte
   assert.doesNotMatch(known.output, /private (handoff|feedback|endpoint token)|Next step/);
   assert.deepEqual(requests.at(-1), {
     route: "/status", auth: `Bearer ${token}`, body: '{"feature":"feature one"}'
+  });
+  const diagnostic = await run("feature one", true);
+  assert.doesNotMatch(diagnostic.output, /private (handoff|feedback|endpoint token)/);
+  const data = JSON.parse(diagnostic.output);
+  assert.equal(data.healthy, true);
+  assert.equal(data.pair.feedbackQueued, true);
+  assert.ok(data.checks.some(item => item.status === "WARN" && item.hint.includes("$bridge-publish")));
+  assert.equal(JSON.parse((await run("unknown", true)).output).healthy, false);
+  assert.deepEqual(pairSummary({ feature: "test", pending: { id: "123", claudeMessage: "private" },
+    explicitClaudeMessage: { preview: "private" }, unrelated: "private" }), {
+    feature: "test", pendingCheckpoint: "123", feedbackQueued: true,
+    mode: undefined, activity: undefined, reviewerConnected: undefined, status: undefined, projectRoot: undefined
   });
   const unknown = await run("unknown");
   assert.equal(unknown.healthy, false);

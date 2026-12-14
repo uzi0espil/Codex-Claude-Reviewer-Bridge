@@ -66,7 +66,7 @@ const allowed = {
   "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery", ...browserFlags],
   "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
   "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree", ...browserFlags],
-  ensure: [], pairs: [], doctor: ["feature"], stop: [], update: ["ref"], report: ["feature", "full"],
+  ensure: [], pairs: ["json"], doctor: ["feature", "json"], stop: [], update: ["ref"], report: ["feature", "full", "json"],
   watch: ["feature", "json", "until"],
   "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
   lock: ["feature", "holder", "mode", "ttl", "lease-id", "wait", "json"]
@@ -265,17 +265,25 @@ function diagnosticPathExists(file, directory = false) {
   }
 }
 
-export async function doctor({ feature } = {}, {
+export function pairSummary(pair) {
+  const { feature, mode, activity, status, reviewerConnected, projectRoot } = pair;
+  return { feature, mode, activity, status, reviewerConnected, projectRoot,
+    pendingCheckpoint: pair.pending?.id ?? null,
+    feedbackQueued: Boolean(pair.queuedClaudeContext || pair.explicitClaudeMessage) };
+}
+
+export async function doctor({ feature, json } = {}, {
   root = reviewerRoot, findCommand = resolveCommand, write = console.log
 } = {}) {
   if (feature !== undefined && !feature.trim()) throw new Error("--feature requires a name.");
   const setupHint = `Run ${platformExample('setup --project-root "<project-directory>"')}.`;
   const startHint = `Run 'just server' or '${platformExample("ensure")}'.`;
-  let nextStep;
+  const checks = [];
+  let summary;
   const check = (label, ok, detail, hint) => {
-    write(`[${ok ? "OK" : "FAIL"}] ${label}${detail ? ` (${detail})` : ""}`);
-    if (!ok) nextStep ??= hint;
+    checks.push({ label, status: ok ? "OK" : "FAIL", detail, hint: ok ? undefined : hint });
   };
+  const warn = (label, hint) => checks.push({ label, status: "WARN", hint });
 
   for (const command of ["git", "node", "npm", "claude", "codex"]) {
     const found = Boolean(findCommand(command));
@@ -299,12 +307,23 @@ export async function doctor({ feature } = {}, {
     check("Bound project directory", projectExists, projectExists ? projectRoot : "missing or inaccessible",
       "Restore access to the project directory configured in bridge.local.json.");
   } else {
-    write("[SKIP] Bound project directory (requires reviewer configuration)");
+    checks.push({ label: "Bound project directory", status: "SKIP", detail: "requires reviewer configuration" });
   }
   check("Broker build", diagnosticPathExists(path.join(root, "dist", "broker.js")), undefined, setupHint);
   check("Claude hook settings", diagnosticPathExists(path.join(root, "claude-bridge.settings.json")), undefined, setupHint);
 
   let endpoint;
+  if (!diagnosticPathExists(path.join(root, "review-policy.local.md"))) {
+    warn("No local policy", "Use $bridge-init-policy to customize reviews.");
+  }
+  if (!diagnosticPathExists(path.join(root, "review-tools.local.json"))) {
+    warn("No local tools manifest", "Use $bridge-init-tools to review optional validation tools.");
+  }
+  try {
+    if (fs.statSync(path.join(root, "src", "broker.ts")).mtimeMs > fs.statSync(path.join(root, "dist", "broker.js")).mtimeMs) {
+      warn("Broker source newer than build", "Run npm run build before the next broker start.");
+    }
+  } catch { /* Missing build is reported above. Source is optional. */ }
   let brokerProblem;
   try {
     endpoint = readJson(path.join(root, "runtime", "endpoint.json"));
@@ -324,7 +343,7 @@ export async function doctor({ feature } = {}, {
     `${startHint} If startup fails, check runtime/bridge.log.`);
 
   if (feature !== undefined && brokerProblem) {
-    write("[SKIP] Pair status (requires a reachable broker)");
+    checks.push({ label: "Pair status", status: "SKIP", detail: "requires a reachable broker" });
   } else if (feature !== undefined) {
     try {
       const pair = await bridgeRequestAt(endpoint, "/status", { feature }, AbortSignal.timeout(2000));
@@ -332,10 +351,13 @@ export async function doctor({ feature } = {}, {
         throw new Error("Invalid pair status");
       }
       check("Pair status", true);
-      write(`  Mode: ${pair.mode}${pair.activity ? ` (${pair.activity})` : ""} | Status: ${pair.status}`);
-      write(`  Reviewer: ${pair.reviewerConnected ? "connected" : "disconnected"}`);
-      write(`  Pending checkpoint: ${pair.pending?.id ?? "none"}`);
-      write(`  Queued feedback: ${pair.queuedClaudeContext || pair.explicitClaudeMessage ? "yes" : "no"}`);
+      summary = pairSummary({ ...pair, feature });
+      if (!pair.reviewerConnected) warn("Reviewer disconnected", "Reconnect the paired Codex reviewer.");
+      if (pair.activity === "standby") warn("Standby", "Use $bridge-resume when ready.");
+      if (pair.status === "waiting-user" && pair.pending) {
+        warn("Awaiting approval", "Inspect the review in Codex before choosing $bridge-publish or $bridge-cancel.");
+      }
+      if (summary.feedbackQueued) warn("Feedback queued", "Check $bridge-status for delivery details.");
     } catch (error) {
       if (error.status === 404) {
         check("Pair status", false, "unknown feature", `Run 'just pairs' or '${platformExample("pairs")}' to list feature names.`);
@@ -344,8 +366,23 @@ export async function doctor({ feature } = {}, {
       }
     }
   }
-  if (nextStep) write(`Next step: ${nextStep}`);
-  return !nextStep;
+  const failures = checks.filter(item => item.status === "FAIL");
+  const healthy = !failures.length;
+  if (json) {
+    write(JSON.stringify({ healthy, checks, pair: summary }));
+  } else {
+    for (const { status, label, detail, hint } of checks) {
+      write(`[${status}] ${label}${detail ? " (" + detail + ")" : ""}${status === "WARN" ? " - " + hint : ""}`);
+    }
+    if (summary) {
+      write(`  Mode: ${summary.mode}${summary.activity ? " (" + summary.activity + ")" : ""} | Status: ${summary.status}`);
+      write("  Reviewer: " + (summary.reviewerConnected ? "connected" : "disconnected"));
+      write("  Pending checkpoint: " + (summary.pendingCheckpoint ?? "none"));
+      write("  Queued feedback: " + (summary.feedbackQueued ? "yes" : "no"));
+    }
+    for (const hint of new Set(failures.map(item => item.hint))) write("Next step: " + hint);
+  }
+  return healthy;
 }
 
 export async function readSessionReport(feature, full = false, request = bridgeRequest) {
@@ -358,7 +395,14 @@ async function report(options) {
   if (!await endpointHealth()) {
     throw new Error("The review bridge is not running; session reports are available only while the server is running.");
   }
-  process.stdout.write(await readSessionReport(requireOption(options, "feature"), options.full === true));
+  const feature = requireOption(options, "feature");
+  const full = options.full === true;
+  if (options.json) {
+    const result = await bridgeRequest("/report", { feature, full, json: true });
+    if (!Array.isArray(result.checkpoints)) throw new Error("Restart the updated broker for JSON reports.");
+    return console.log(JSON.stringify(result));
+  }
+  process.stdout.write(await readSessionReport(feature, full));
 }
 
 const watchStates = [
@@ -605,9 +649,10 @@ async function withSessionLock(feature, role, start) {
   try { return await start(generation); } finally { release(); }
 }
 
-async function listPairs() {
+async function listPairs(options) {
   if (!await endpointHealth()) throw new Error("The review bridge is not running. Start it with 'just server'.");
   const pairs = await bridgeRequest("/pairs");
+  if (options.json) return console.log(JSON.stringify(pairs.map(pairSummary)));
   const endpoint = readJson(endpointPath);
   if (endpoint.herdrTerminal) console.log(`Shared server: ${endpoint.herdrTerminal} (review-bridge), PID ${endpoint.pid}`);
   if (!pairs.length) return console.log("No stored feature pairs.");
@@ -1433,7 +1478,7 @@ const help = {
   report: ["Print this broker session's checkpoint report", "--feature <name>", "--feature api", "Handoffs are hidden unless --full is supplied."],
   watch: ["Stream pair activity", "--feature <name>", "--feature api --until pass,needs_user",
     "By default watch continues indefinitely. Comma-separated --until matches: " + watchMatches.join(", ")],
-  "review-options": ["Inspect or change pair settings", "--feature <name>", "--feature api --interim review"],
+  "review-options": ["Change pair settings", "--feature <name>", "--feature api --interim review"],
   lock: ["Manage work leases", "<acquire|run|release|status> [name]", "status --json",
     "Acquire or run with --feature <name> --mode shared|exclusive. For solo runs use --holder solo:<name> (default shared). Append -- <command> for run. Release with the owner and --lease-id."],
   stop: ["Gracefully stop the broker", "", ""],
@@ -1491,7 +1536,7 @@ export async function main(argv = process.argv.slice(2)) {
     ? withSessionLock(options.feature, "codex", () => startReviewer(options, passthrough))
     : startReviewer(options, passthrough);
   if (command === "ensure") return void await ensureBridge();
-  if (command === "pairs") return listPairs();
+  if (command === "pairs") return listPairs(options);
   if (command === "doctor") {
     if (!await doctor(options)) process.exitCode = 1;
     return;

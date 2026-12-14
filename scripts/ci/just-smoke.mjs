@@ -65,6 +65,9 @@ try {
     ["notifications", "off"],
   );
   assert.deepEqual(invoke(["terminal", "herdr"]), ["terminal", "herdr"]);
+  assert.deepEqual(invoke(["pairs", "--json"]), ["pairs", "--json"]);
+  assert.deepEqual(invoke(["doctor", "--json"]), ["doctor", "--json"]);
+  assert.deepEqual(invoke(["doctor", "api", "--json"]), ["doctor", "--feature", "api", "--json"]);
   assert.deepEqual(invoke(["pairs"]), ["pairs"]);
   assert.deepEqual(invoke(["doctor"]), ["doctor"]);
   assert.deepEqual(invoke(["doctor", "feature name"]), ["doctor", "--feature", "feature name"]);
