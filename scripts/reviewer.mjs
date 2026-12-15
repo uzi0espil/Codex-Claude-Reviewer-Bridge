@@ -760,7 +760,11 @@ export function leaseNotice(event, lease, { json = false, at, exitCode, signal, 
     return `lease already absent: ${lease.id} (${formatLeaseOutcome(outcome)})`;
   }
   const releasedAt = at instanceof Date ? at.toISOString() : (at ?? lease.releasedAt);
-  if (!releasedAt) throw new Error("Release notice requires a broker release timestamp.");
+  if (!releasedAt) {
+    const note = "release time unavailable; restart the broker";
+    if (json) return JSON.stringify({ event: "lease-released", id: lease.id, ...outcome, warning: note });
+    return `lease released: ${lease.id} (${formatLeaseOutcome(outcome)}; ${note})`;
+  }
   if (json) return JSON.stringify({ event: "lease-released", id: lease.id, releasedAt, ...outcome });
   return `lease released: ${lease.id} at ${releasedAt} (${formatLeaseOutcome(outcome)})`;
 }

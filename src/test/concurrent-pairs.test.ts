@@ -138,8 +138,9 @@ test("one broker isolates simultaneous pair checkpoints and terminal exits", { t
   const bReleaseEvent = (await call("/watch", { feature: "b", after: 0 })).events
     .findLast((event: any) => event.type === "lease-released" && event.lease?.id === workloadLease);
   assert.ok(bReleaseEvent?.lease?.releasedAt);
+  const stoppedStatus = process.platform === "win32" ? "exit 1" : "signal SIGKILL";
   assert.match((stoppedWork.error as any).stderr,
-    new RegExp(`lease released: ${workloadLease} at ${bReleaseEvent.lease.releasedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(signal SIGKILL; Work lease owner exited\\.\\)`));
+    new RegExp(`lease released: ${workloadLease} at ${bReleaseEvent.lease.releasedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(${stoppedStatus}; Work lease owner exited\\.\\)`));
   const held = JSON.parse((await waitForExclusive).stdout);
   assert.match((await cli("pairs")).stdout, /machine-load a exclusive age=\d+s ttl=30m/);
   assert.deepEqual((await call("/lock/status")).leases, [held]);
@@ -236,9 +237,14 @@ test("one broker isolates simultaneous pair checkpoints and terminal exits", { t
   assert.ok("error" in soloSignal);
   const sigNotices = parseNotices(soloSignal.error.stderr);
   assert.equal(sigNotices[1].event, "lease-released");
-  assert.equal(sigNotices[1].exitCode, null);
-  assert.equal(sigNotices[1].signal, "SIGTERM");
-  assert.match(sigNotices[1].reason, /SIGTERM/);
+  if (process.platform === "win32") {
+    assert.equal(sigNotices[1].exitCode, 1);
+    assert.equal("signal" in sigNotices[1], false);
+  } else {
+    assert.equal(sigNotices[1].exitCode, null);
+    assert.equal(sigNotices[1].signal, "SIGTERM");
+    assert.match(sigNotices[1].reason, /SIGTERM/);
+  }
 
   // Spawn failure reports failure reason without a synthetic exitCode.
   const soloSpawnFail = await cli("lock", "run", "solo-load", "--holder", "solo:spawn", "--json", "--",

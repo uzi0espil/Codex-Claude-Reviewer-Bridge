@@ -7,7 +7,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
@@ -92,7 +93,83 @@ test("formats lease grant and release notices", () => {
   assert.deepEqual(JSON.parse(leaseNotice("absent", lease, { json: true, exitCode: 0 })), {
     event: "lease-absent", id: lease.id, exitCode: 0
   });
-  assert.throws(() => leaseNotice("released", lease, { exitCode: 0 }), /Release notice requires a broker release timestamp/);
+  assert.equal(
+    leaseNotice("released", lease, { exitCode: 0 }),
+    "lease released: 3f2a9c1e-0000-4000-8000-000000000000 (exit 0; release time unavailable; restart the broker)"
+  );
+  assert.deepEqual(JSON.parse(leaseNotice("released", lease, { json: true, exitCode: 0 })), {
+    event: "lease-released",
+    id: lease.id,
+    exitCode: 0,
+    warning: "release time unavailable; restart the broker"
+  });
+});
+
+test("lock run preserves exit status when an older broker omits releasedAt on cleanup", async (t) => {
+  const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-old-broker-"));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  fs.mkdirSync(path.join(root, "scripts"), { recursive: true });
+  fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, "package.json"), path.join(root, "package.json"));
+  fs.copyFileSync(path.join(repoRoot, "scripts", "reviewer.mjs"), path.join(root, "scripts", "reviewer.mjs"));
+  fs.cpSync(path.join(repoRoot, "dist"), path.join(root, "dist"), { recursive: true });
+
+  const baseLease = {
+    id: "7a1b2c3d-0000-4000-8000-000000000000",
+    name: "machine-load",
+    holder: "solo:old-broker",
+    mode: "shared",
+    grantedAt: "2026-01-05T14:13:46.017Z",
+    expiresAt: new Date(Date.now() + 600_000).toISOString()
+  };
+  const server = http.createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain request body */ }
+    if (req.url === "/lock/acquire") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(baseLease));
+      return;
+    }
+    if (req.url === "/lock/arm" || req.url === "/lock/check") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/lock/release") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(baseLease));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  fs.writeFileSync(
+    path.join(root, "runtime", "endpoint.json"),
+    JSON.stringify({ url: `http://127.0.0.1:${port}`, token: "test-token" })
+  );
+
+  const runCli = promisify(execFile);
+  const textRun = await runCli(process.execPath, [
+    path.join(root, "scripts", "reviewer.mjs"),
+    "lock", "run", "machine-load", "--holder", "solo:old-broker", "--",
+    process.execPath, "-e", "console.log('ok')"
+  ], { cwd: root, timeout: 5000 });
+  assert.equal(textRun.stdout.trim(), "ok");
+  assert.match(textRun.stderr, /lease released: 7a1b2c3d-0000-4000-8000-000000000000 \(exit 0; release time unavailable; restart the broker\)/);
+
+  const jsonRun = await runCli(process.execPath, [
+    path.join(root, "scripts", "reviewer.mjs"),
+    "lock", "run", "machine-load", "--holder", "solo:old-broker", "--json", "--",
+    process.execPath, "-e", "console.log('ok-json')"
+  ], { cwd: root, timeout: 5000 });
+  assert.equal(jsonRun.stdout.trim(), "ok-json");
+  const notices = jsonRun.stderr.split(/\r?\n/).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+  assert.equal(notices[1].event, "lease-released");
+  assert.equal(notices[1].exitCode, 0);
+  assert.equal("releasedAt" in notices[1], false);
+  assert.match(notices[1].warning, /restart the broker/i);
 });
 
 test("rejects unknown CLI options", () => {
