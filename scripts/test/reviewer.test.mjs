@@ -7,7 +7,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
@@ -22,6 +23,7 @@ import {
   main,
   usage,
   folderToolId,
+  leaseNotice,
   syncPermissionConfig,
   parseArguments,
   pairedCodexArguments,
@@ -46,6 +48,128 @@ test("parses CLI options and preserves tool arguments", () => {
       passthrough: ["--model", "gpt-5", "a'b"]
     }
   );
+});
+
+test("formats lease grant and release notices", () => {
+  const lease = {
+    id: "3f2a9c1e-0000-4000-8000-000000000000", name: "machine-load", feature: "api-retry",
+    mode: "shared", grantedAt: "2026-01-05T14:13:46.017Z", expiresAt: "2026-01-05T15:13:46.017Z"
+  };
+  const solo = {
+    id: "7a1b2c3d-0000-4000-8000-000000000000", name: "machine-load", holder: "solo:worker",
+    mode: "shared", grantedAt: "2026-01-05T14:13:46.017Z", expiresAt: "2026-01-05T15:13:46.017Z"
+  };
+  assert.equal(leaseNotice("granted", lease),
+    "lease granted: machine-load shared 3f2a9c1e-0000-4000-8000-000000000000 ttl=60m at 2026-01-05T14:13:46.017Z");
+  assert.equal(leaseNotice("granted", solo),
+    "lease granted: machine-load (solo:worker) shared 7a1b2c3d-0000-4000-8000-000000000000 ttl=60m at 2026-01-05T14:13:46.017Z");
+  assert.equal(leaseNotice("released", lease, { at: new Date("2026-01-05T14:14:48.807Z"), exitCode: 0 }),
+    "lease released: 3f2a9c1e-0000-4000-8000-000000000000 at 2026-01-05T14:14:48.807Z (exit 0)");
+  assert.equal(leaseNotice("released", lease, {
+    at: "2026-01-05T14:14:48.807Z", exitCode: null, signal: "SIGTERM", reason: "Workload stopped by SIGTERM."
+  }), "lease released: 3f2a9c1e-0000-4000-8000-000000000000 at 2026-01-05T14:14:48.807Z (signal SIGTERM; Workload stopped by SIGTERM.)");
+  assert.equal(leaseNotice("released", lease, {
+    at: "2026-01-05T14:14:48.807Z", reason: "spawn missing ENOENT"
+  }), "lease released: 3f2a9c1e-0000-4000-8000-000000000000 at 2026-01-05T14:14:48.807Z (not started; spawn missing ENOENT)");
+  assert.equal(leaseNotice("absent", lease, { exitCode: 0 }),
+    "lease already absent: 3f2a9c1e-0000-4000-8000-000000000000 (exit 0)");
+  assert.deepEqual(JSON.parse(leaseNotice("granted", lease, { json: true })), {
+    event: "lease-granted", id: lease.id, name: "machine-load", feature: "api-retry", mode: "shared",
+    ttlMinutes: 60, grantedAt: lease.grantedAt, expiresAt: lease.expiresAt
+  });
+  assert.deepEqual(JSON.parse(leaseNotice("granted", solo, { json: true })), {
+    event: "lease-granted", id: solo.id, name: "machine-load", holder: "solo:worker", mode: "shared",
+    ttlMinutes: 60, grantedAt: solo.grantedAt, expiresAt: solo.expiresAt
+  });
+  assert.deepEqual(JSON.parse(leaseNotice("released", lease, { json: true, at: new Date("2026-01-05T14:14:48.807Z"), exitCode: 2 })), {
+    event: "lease-released", id: lease.id, releasedAt: "2026-01-05T14:14:48.807Z", exitCode: 2
+  });
+  assert.deepEqual(JSON.parse(leaseNotice("released", lease, {
+    json: true, at: "2026-01-05T14:14:48.807Z", exitCode: null, signal: "SIGKILL", reason: "Work lease owner exited."
+  })), {
+    event: "lease-released", id: lease.id, releasedAt: "2026-01-05T14:14:48.807Z",
+    exitCode: null, signal: "SIGKILL", reason: "Work lease owner exited."
+  });
+  assert.deepEqual(JSON.parse(leaseNotice("absent", lease, { json: true, exitCode: 0 })), {
+    event: "lease-absent", id: lease.id, exitCode: 0
+  });
+  assert.equal(
+    leaseNotice("released", lease, { exitCode: 0 }),
+    "lease released: 3f2a9c1e-0000-4000-8000-000000000000 (exit 0; release time unavailable; restart the broker)"
+  );
+  assert.deepEqual(JSON.parse(leaseNotice("released", lease, { json: true, exitCode: 0 })), {
+    event: "lease-released",
+    id: lease.id,
+    exitCode: 0,
+    warning: "release time unavailable; restart the broker"
+  });
+});
+
+test("lock run preserves exit status when an older broker omits releasedAt on cleanup", async (t) => {
+  const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "reviewer-old-broker-"));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  fs.mkdirSync(path.join(root, "scripts"), { recursive: true });
+  fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, "package.json"), path.join(root, "package.json"));
+  fs.copyFileSync(path.join(repoRoot, "scripts", "reviewer.mjs"), path.join(root, "scripts", "reviewer.mjs"));
+  fs.cpSync(path.join(repoRoot, "dist"), path.join(root, "dist"), { recursive: true });
+
+  const baseLease = {
+    id: "7a1b2c3d-0000-4000-8000-000000000000",
+    name: "machine-load",
+    holder: "solo:old-broker",
+    mode: "shared",
+    grantedAt: "2026-01-05T14:13:46.017Z",
+    expiresAt: new Date(Date.now() + 600_000).toISOString()
+  };
+  const server = http.createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain request body */ }
+    if (req.url === "/lock/acquire") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(baseLease));
+      return;
+    }
+    if (req.url === "/lock/arm" || req.url === "/lock/check") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/lock/release") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(baseLease));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  fs.writeFileSync(
+    path.join(root, "runtime", "endpoint.json"),
+    JSON.stringify({ url: `http://127.0.0.1:${port}`, token: "test-token" })
+  );
+
+  const runCli = promisify(execFile);
+  const textRun = await runCli(process.execPath, [
+    path.join(root, "scripts", "reviewer.mjs"),
+    "lock", "run", "machine-load", "--holder", "solo:old-broker", "--",
+    process.execPath, "-e", "console.log('ok')"
+  ], { cwd: root, timeout: 5000 });
+  assert.equal(textRun.stdout.trim(), "ok");
+  assert.match(textRun.stderr, /lease released: 7a1b2c3d-0000-4000-8000-000000000000 \(exit 0; release time unavailable; restart the broker\)/);
+
+  const jsonRun = await runCli(process.execPath, [
+    path.join(root, "scripts", "reviewer.mjs"),
+    "lock", "run", "machine-load", "--holder", "solo:old-broker", "--json", "--",
+    process.execPath, "-e", "console.log('ok-json')"
+  ], { cwd: root, timeout: 5000 });
+  assert.equal(jsonRun.stdout.trim(), "ok-json");
+  const notices = jsonRun.stderr.split(/\r?\n/).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+  assert.equal(notices[1].event, "lease-released");
+  assert.equal(notices[1].exitCode, 0);
+  assert.equal("releasedAt" in notices[1], false);
+  assert.match(notices[1].warning, /restart the broker/i);
 });
 
 test("rejects unknown CLI options", () => {

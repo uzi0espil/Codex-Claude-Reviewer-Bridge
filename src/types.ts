@@ -82,6 +82,7 @@ export interface WorkLease {
   mode: "exclusive" | "shared";
   grantedAt: string;
   expiresAt: string;
+  releasedAt?: string;
   managed?: boolean;
   draining?: "expired" | "owner-exited";
 }

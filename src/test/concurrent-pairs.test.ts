@@ -124,14 +124,23 @@ test("one broker isolates simultaneous pair checkpoints and terminal exits", { t
   ], { cwd: root, timeout: 5000 });
   const marker = path.join(root, "workload-started");
   const managedResult = cli("lock", "run", "machine-load", "--feature", "b", "--mode", "shared", "--",
-    process.execPath, "-e", "require('fs').writeFileSync(process.argv[1], 'running'); setTimeout(() => {}, 4000);", marker)
+    process.execPath, "-e", "require('fs').writeFileSync(process.argv[1], process.env.REVIEW_BRIDGE_LEASE_ID || 'missing'); setTimeout(() => {}, 4000);", marker)
     .then((value) => ({ value }), (error: Error) => ({ error }));
   await waitFor(() => fs.existsSync(marker), Boolean);
+  const workloadLease = fs.readFileSync(marker, "utf8");
+  assert.match(workloadLease, /^[0-9a-f-]{36}$/);
   const waitForExclusive = cli("lock", "acquire", "machine-load", "--feature", "a", "--mode", "exclusive", "--wait", "--json");
   fs.unlinkSync(ownerB);
   const stoppedWork = await managedResult;
   assert.ok("error" in stoppedWork);
   assert.match(stoppedWork.error.message, /owner exited|cleanup is required/);
+  assert.match((stoppedWork.error as any).stderr, new RegExp(`lease granted: machine-load shared ${workloadLease} ttl=30m at `));
+  const bReleaseEvent = (await call("/watch", { feature: "b", after: 0 })).events
+    .findLast((event: any) => event.type === "lease-released" && event.lease?.id === workloadLease);
+  assert.ok(bReleaseEvent?.lease?.releasedAt);
+  const stoppedStatus = process.platform === "win32" ? "exit 1" : "signal SIGKILL";
+  assert.match((stoppedWork.error as any).stderr,
+    new RegExp(`lease released: ${workloadLease} at ${bReleaseEvent.lease.releasedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(${stoppedStatus}; Work lease owner exited\\.\\)`));
   const held = JSON.parse((await waitForExclusive).stdout);
   assert.match((await cli("pairs")).stdout, /machine-load a exclusive age=\d+s ttl=30m/);
   assert.deepEqual((await call("/lock/status")).leases, [held]);
@@ -193,9 +202,67 @@ test("one broker isolates simultaneous pair checkpoints and terminal exits", { t
   const finishedWork = await restartingWork;
   if ("error" in finishedWork) throw finishedWork.error;
   assert.match(finishedWork.value.stdout, /finished/);
+  assert.match(finishedWork.value.stderr, /lease granted: restart-test exclusive [0-9a-f-]{36} ttl=30m at /);
+  const aReleaseEvent = (await call("/watch", { feature: "a", after: leaseCursor })).events
+    .findLast((event: any) => event.type === "lease-released");
+  assert.ok(aReleaseEvent?.lease?.releasedAt);
+  assert.match(finishedWork.value.stderr,
+    new RegExp(`lease released: ${aReleaseEvent.lease.id} at ${aReleaseEvent.lease.releasedAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(exit 0\\)`));
   assert.deepEqual((await call("/lock/status")).leases, [held]);
   const events = (await call("/watch", { feature: "a", after: leaseCursor })).events;
   assert.equal(events.find((event: any) => event.type === "lease-restored").lease.id, held.id);
   fs.unlinkSync(ownerA);
   assert.deepEqual((await call("/lock/status")).leases, []);
+
+  // Solo holder JSON run: nonzero exit + stderr diagnostics + preserved stdout.
+  const parseNotices = (stderr: string) => stderr.split(/\r?\n/).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+  const soloNonZero = await cli("lock", "run", "solo-load", "--holder", "solo:worker", "--json", "--",
+    process.execPath, "-e", "console.log('work-stdout'); console.error('diag-stderr'); process.exit(3);")
+    .then((value) => ({ value }), (error: any) => ({ error }));
+  assert.ok("error" in soloNonZero);
+  assert.equal(soloNonZero.error.code, 3);
+  assert.equal(soloNonZero.error.stdout.trim(), "work-stdout");
+  assert.match(soloNonZero.error.stderr, /diag-stderr/);
+  const nonZeroNotices = parseNotices(soloNonZero.error.stderr);
+  assert.equal(nonZeroNotices[0].event, "lease-granted");
+  assert.equal(nonZeroNotices[0].holder, "solo:worker");
+  assert.equal(nonZeroNotices[1].event, "lease-released");
+  assert.equal(nonZeroNotices[1].exitCode, 3);
+  assert.ok(nonZeroNotices[1].releasedAt);
+
+  // Signal termination reports signal and null exitCode.
+  const soloSignal = await cli("lock", "run", "solo-load", "--holder", "solo:sig", "--json", "--",
+    process.execPath, "-e", "process.kill(process.pid, 'SIGTERM'); setTimeout(() => {}, 1000);")
+    .then((value) => ({ value }), (error: any) => ({ error }));
+  assert.ok("error" in soloSignal);
+  const sigNotices = parseNotices(soloSignal.error.stderr);
+  assert.equal(sigNotices[1].event, "lease-released");
+  if (process.platform === "win32") {
+    assert.equal(sigNotices[1].exitCode, 1);
+    assert.equal("signal" in sigNotices[1], false);
+  } else {
+    assert.equal(sigNotices[1].exitCode, null);
+    assert.equal(sigNotices[1].signal, "SIGTERM");
+    assert.match(sigNotices[1].reason, /SIGTERM/);
+  }
+
+  // Spawn failure reports failure reason without a synthetic exitCode.
+  const soloSpawnFail = await cli("lock", "run", "solo-load", "--holder", "solo:spawn", "--json", "--",
+    path.join(root, "no-such-binary-xyz"))
+    .then((value) => ({ value }), (error: any) => ({ error }));
+  assert.ok("error" in soloSpawnFail);
+  const spawnNotices = parseNotices(soloSpawnFail.error.stderr);
+  assert.equal(spawnNotices[1].event, "lease-released");
+  assert.equal("exitCode" in spawnNotices[1], false);
+  assert.match(spawnNotices[1].reason, /ENOENT|not found/i);
+
+  // Already-absent lease (404 on cleanup) emits lease-absent instead of lease-released.
+  const soloAbsent = await cli("lock", "run", "solo-load", "--holder", "solo:absent", "--json", "--",
+    process.execPath, "-e",
+    `require('child_process').execFileSync(process.execPath, [${JSON.stringify(path.join(root, "scripts", "reviewer.mjs"))}, 'lock', 'release', 'solo-load', '--holder', 'solo:absent', '--lease-id', process.env.REVIEW_BRIDGE_LEASE_ID], { stdio: 'inherit' });`);
+  const absentNotices = parseNotices(soloAbsent.stderr);
+  assert.equal(absentNotices[0].event, "lease-granted");
+  assert.equal(absentNotices[1].event, "lease-absent");
+  assert.equal(absentNotices[1].exitCode, 0);
+  assert.equal("releasedAt" in absentNotices[1], false);
 });

@@ -167,6 +167,19 @@ test("restart restores the grant and keeps expired managed work blocked pending 
   restarted.tick();
   assert.equal(restarted.active()[0].draining, "expired");
   assert.throws(() => restarted.acquire(request("b"), false, () => {}), /busy/);
-  restarted.operate("a", lease.name, lease.id, "release");
+  const releasedPaired = restarted.operate("a", lease.name, lease.id, "release");
+  assert.equal(releasedPaired.releasedAt, new Date(70_000).toISOString());
+  assert.equal(restarted.evidence(disk.get("a")!)?.history.at(-1)?.lease?.releasedAt, releasedPaired.releasedAt);
   assert.deepEqual(restarted.active(), []);
+
+  const soloOwner = processLeaseOwner({ holder: "solo:release-ts" });
+  t.after(() => soloOwner.close());
+  let soloLease!: WorkLease;
+  restarted.acquire({
+    holder: "solo:release-ts", name: "machine-load", mode: "shared", minutes: 1,
+    generation: soloOwner.generation, requestId: randomUUID()
+  }, false, (result) => { soloLease = result as WorkLease; });
+  advance(5_000);
+  const releasedSolo = restarted.operate(undefined, soloLease.name, soloLease.id, "release", "solo:release-ts");
+  assert.equal(releasedSolo.releasedAt, new Date(75_000).toISOString());
 });
