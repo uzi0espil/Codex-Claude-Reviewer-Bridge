@@ -68,7 +68,7 @@ const allowed = {
   "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery", ...browserFlags],
   "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
   "start-reviewer": ["prompt", "feature", "profile", "resume", "last", "session", "project-root", "worktree", ...browserFlags],
-  ensure: [], pairs: ["json"], doctor: ["feature", "json"], stop: [], update: ["ref"], report: ["feature", "full", "json"],
+  ensure: [], dashboard: [], pairs: ["json"], doctor: ["feature", "json"], stop: [], update: ["ref"], report: ["feature", "full", "json"],
   watch: ["feature", "json", "until"],
   "review-options": ["feature", "interim", "delivery", "idle-minutes", "interim-stall-skips", "interim-stall-minutes"],
   lock: ["feature", "holder", "mode", "ttl", "lease-id", "wait", "json"]
@@ -274,6 +274,19 @@ export function pairSummary(pair) {
     feedbackQueued: Boolean(pair.queuedClaudeContext || pair.explicitClaudeMessage) };
 }
 
+function validBrokerEndpoint(endpoint) {
+  const url = new URL(endpoint?.url);
+  // The local broker binds to IPv4 loopback. Never send its token elsewhere.
+  return url.origin === endpoint.url && url.protocol === "http:" && url.hostname === "127.0.0.1" &&
+    Boolean(url.port) && typeof endpoint.token === "string" && Boolean(endpoint.token.trim());
+}
+
+async function dashboardRequest(route, body, signal) {
+  const endpoint = readJson(endpointPath);
+  if (!validBrokerEndpoint(endpoint)) throw new Error("Invalid endpoint metadata.");
+  return bridgeRequestAt(endpoint, route, body, AbortSignal.any([signal, AbortSignal.timeout(2500)]));
+}
+
 export async function doctor({ feature, json } = {}, {
   root = reviewerRoot, findCommand = resolveCommand, write = console.log
 } = {}) {
@@ -329,12 +342,7 @@ export async function doctor({ feature, json } = {}, {
   let brokerProblem;
   try {
     endpoint = readJson(path.join(root, "runtime", "endpoint.json"));
-    const url = new URL(endpoint?.url);
-    // The local broker binds to IPv4 loopback. Never send its token elsewhere.
-    if (url.origin !== endpoint.url || url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port ||
-        typeof endpoint.token !== "string" || !endpoint.token.trim()) {
-      brokerProblem = "invalid endpoint metadata";
-    }
+    if (!validBrokerEndpoint(endpoint)) brokerProblem = "invalid endpoint metadata";
   } catch (error) {
     brokerProblem = error.code === "ENOENT" ? "endpoint file missing" : "unreadable or invalid endpoint metadata";
   }
@@ -1586,6 +1594,8 @@ const help = {
   "start-reviewer": ["Run paired or standalone Codex", "[-- Codex arguments]", "--feature api"],
   ensure: ["Ensure the broker is running", "", ""],
   pairs: ["List stored pairs and connection states", "", ""],
+  dashboard: ["Monitor all workstreams without starting agents", "", "",
+    "Refreshes every 2 seconds. Up/Down select, Enter details, R report metadata, D doctor, Esc back, Q quit. Redirect for one snapshot."],
   doctor: ["Check local setup and broker health", "[--feature <name>]", "--feature api", "Omit the feature to skip pair checks."],
   report: ["Print this broker session's checkpoint report", "[--feature <name>]", "--feature api", "Handoffs are hidden unless --full is supplied."],
   watch: ["Stream pair activity", "[--feature <name>]", "--feature api --until pass,needs_user",
@@ -1650,6 +1660,10 @@ export async function main(argv = process.argv.slice(2)) {
     : startReviewer(options, passthrough);
   if (command === "ensure") return void await ensureBridge();
   if (command === "pairs") return listPairs(options);
+  if (command === "dashboard") {
+    const { dashboard } = await import("./dashboard.mjs");
+    return dashboard({ request: dashboardRequest, doctor });
+  }
   if (command === "doctor") {
     if (!await doctor(options)) process.exitCode = 1;
     return;
