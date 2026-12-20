@@ -376,6 +376,10 @@ stale decisions are rejected.
 
 ## Status and recovery
 
+`just dashboard` refreshes every two seconds and reconnects automatically.
+Use arrows to select or scroll, Enter for details, R for checkpoint metadata,
+D for diagnostics, Esc to return and Q to quit. Redirect for one snapshot.
+
 Run `just doctor [feature]` to check setup, broker health and optional pair
 state without starting agents. Failures exit 1. Warnings include recovery advice
 and preserve success. Use `$bridge-status` in Codex for routing IDs and queues.
@@ -408,13 +412,10 @@ Status shows its ID, time, short preview, and delivery state. Use
 `$bridge-discard-message` to remove that exact message. Switching the bridge off
 also discards it and reports its ID. Checkpoint cancellation does not remove it.
 
-For an opt-in live check after building, run
-`node scripts/force-publish-live-smoke.mjs`. It uses real Claude and Codex capacity
-in a disposable instance, queues feedback while Claude runs a controlled fixture,
-checks that a newer real Stop and broker restart preserve it, verifies next-prompt
-delivery, and invokes the discard skill. Private logs and evidence stay under
-ignored `runtime/force-publish-live-*`; the temporary Codex login copy is removed
-on exit. The factory broker and paired application configuration are untouched.
+After building, `node scripts/force-publish-live-smoke.mjs` uses real Claude and
+Codex capacity in a disposable instance to test queued feedback across Stop and
+restart, delivery and discard. Logs stay in ignored `runtime/force-publish-live-*`.
+The temporary Codex login copy is removed on exit.
 
 For broker-level diagnosis, inspect ignored `runtime/bridge.log`. See
 [Architecture](architecture.md) for routing, concurrency, persistence, and the

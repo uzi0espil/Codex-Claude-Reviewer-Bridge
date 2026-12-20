@@ -53,7 +53,8 @@ function runNpm(script) {
     case "server":
       return runReviewer(["ensure"]);
     case "pairs":
-      return runReviewer(["pairs", ...args]);
+    case "dashboard":
+      return runReviewer([recipe, ...args]);
     case "report":
     case "watch":
     case "review-options":
@@ -142,6 +143,11 @@ server:
 # List stored feature pairs and their reviewer connection state.
 [script("node")]
 pairs *options:
+    {{ runner }}
+
+# Monitor workstreams interactively or print one snapshot when redirected.
+[script("node")]
+dashboard:
     {{ runner }}
 
 # Check local reviewer setup, broker health, and optional feature status.

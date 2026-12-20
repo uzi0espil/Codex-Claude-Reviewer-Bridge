@@ -69,6 +69,7 @@ try {
   assert.deepEqual(invoke(["doctor", "--json"]), ["doctor", "--json"]);
   assert.deepEqual(invoke(["doctor", "api", "--json"]), ["doctor", "--feature", "api", "--json"]);
   assert.deepEqual(invoke(["pairs"]), ["pairs"]);
+  assert.deepEqual(invoke(["dashboard"]), ["dashboard"]);
   assert.deepEqual(invoke(["doctor"]), ["doctor"]);
   assert.deepEqual(invoke(["doctor", "feature name"]), ["doctor", "--feature", "feature name"]);
   assert.deepEqual(invoke(["doctor", "missing feature"], 1), ["doctor", "--feature", "missing feature"]);
