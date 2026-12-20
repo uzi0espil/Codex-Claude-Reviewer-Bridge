@@ -32,7 +32,8 @@ import { planAutoDelivery } from "./auto-delivery.js";
 import { CodexThreadBusyError, isCodexThreadBusyError } from "./codex-turn-policy.js";
 import { captureClaudeMessage, createPulledReview, pullQueueError, pullReviewError } from "./pulled-message.js";
 import { SessionReportLedger } from "./session-report.js";
-import { readNotificationProfile, readInstanceDefaultMode } from "./instance-config.js";
+import { readNotificationProfile, readInstanceDefaultMode, readReminderSettings } from "./instance-config.js";
+import { awaitingApproval, checkApproval, startApproval, type ApprovalKind, type ReminderSettings } from "./approval-reminders.js";
 import {
   checkpointDeferralError, interimSkipNotice, interimStallTransition, normalizeBackgroundTasks, recordInterimSkip
 } from "./interim-review.js";
@@ -91,14 +92,14 @@ function log(message: string): void {
   fs.appendFileSync(logPath, `${new Date().toISOString()} ${message}\n`);
 }
 
-function notifyUser(kind: AttentionEventKind, displayName: string): void {
+function notifyUser(kind: AttentionEventKind, displayName: string, waitingMinutes?: number): void {
   try {
     if (!shouldNotify(readNotificationProfile(), kind)) return;
   } catch (error) {
     log(`Desktop notification configuration is invalid: ${String(error)}`);
     return;
   }
-  sendDesktopNotification({ kind, displayName }, {
+  sendDesktopNotification({ kind, displayName, waitingMinutes }, {
     onError: (message) => log(`Desktop notification '${kind}' failed: ${message}`)
   });
 }
@@ -577,6 +578,7 @@ async function finishReview(turn: CompletedTurn): Promise<void> {
   }
 
   if (pair.mode !== "auto") {
+    const kind = pair.mode === "once" ? "review-ready-once" : "review-ready-manual";
     sessionReports.complete(pair.feature, pendingId, turn.text, {
       codexTurnId: turn.turnId,
       status: "waiting-user"
@@ -584,9 +586,12 @@ async function finishReview(turn: CompletedTurn): Promise<void> {
     store.update(pair.feature, (value) => {
       value.status = "waiting-user";
       value.lastCodexResponse = turn.text;
-      if (value.pending) value.pending.codexResponse = turn.text;
+      if (value.pending) {
+        value.pending.codexResponse = turn.text;
+        value.pending.approvalWait = startApproval(kind);
+      }
     }, finished("waiting-user"), { type: "paused", checkpointId: pendingId, reason: "manual-publication" });
-    notifyUser(pair.mode === "once" ? "review-ready-once" : "review-ready-manual", pair.displayName);
+    notifyUser(kind, pair.displayName);
     return;
   }
 
@@ -627,6 +632,7 @@ async function finishReview(turn: CompletedTurn): Promise<void> {
       else if (value.pending) {
         value.pending.codexResponse = continuation;
         value.pending.deliveryKind = "continuation";
+        value.pending.approvalWait = startApproval("auto-continuation-awaiting-user");
       }
     }, finished(delivery.outcome), ...(delivery.clearPending ? [] : [{
       type: "paused" as const, checkpointId: pendingId, reason: "continuation-awaiting-user"
@@ -665,6 +671,11 @@ async function finishReview(turn: CompletedTurn): Promise<void> {
     return;
   }
   log(`Auto response requires user review: ${resolution.reason}.`);
+  const notificationKind: ApprovalKind = resolution.reason === "needs-user"
+    ? "auto-needs-user"
+    : resolution.reason === "round-limit"
+      ? "auto-round-limit"
+      : "auto-control-error";
   const report = sessionReports.complete(pair.feature, pendingId, resolution.response, {
     codexTurnId: turn.turnId,
     decision: pair.pending.autoDecision,
@@ -674,14 +685,12 @@ async function finishReview(turn: CompletedTurn): Promise<void> {
   store.update(pair.feature, (value) => {
     value.status = "waiting-user";
     value.lastCodexResponse = resolution.response;
-    if (value.pending) value.pending.codexResponse = resolution.response;
+    if (value.pending) {
+      value.pending.codexResponse = resolution.response;
+      value.pending.approvalWait = startApproval(notificationKind);
+    }
   }, finished("waiting-user"), { type: "paused", checkpointId: pendingId, reason: resolution.reason });
   log(`Completed ${pair.feature} checkpoint ${pendingId} awaiting user in ${report?.durationMs ?? 0}ms.`);
-  const notificationKind: AttentionEventKind = resolution.reason === "needs-user"
-    ? "auto-needs-user"
-    : resolution.reason === "round-limit"
-      ? "auto-round-limit"
-      : "auto-control-error";
   notifyUser(notificationKind, pair.displayName);
 }
 
@@ -718,9 +727,12 @@ function finishPulledReview(turn: CompletedTurn): void {
 }
 
 async function handleTurnCompleted(turn: CompletedTurn): Promise<void> {
-  activeCodexThreads.delete(turn.threadId);
   const owner = store.all().find((pair) => pair.pending?.codexTurnId === turn.turnId
     || pair.activeQuestionAdvisory?.codexTurnId === turn.turnId || pair.pulledReview?.codexTurnId === turn.turnId);
+  // A replay of an already completed checkpoint must not restart its wait or
+  // clear the busy flag of a newer turn on the same thread.
+  if (owner?.pending?.codexTurnId === turn.turnId && owner.status === "waiting-user") return;
+  activeCodexThreads.delete(turn.threadId);
   if (owner?.mode === "auto" && turn.status === "failed" && isUsageLimit(turn.error)) {
     if (owner.pending?.codexTurnId === turn.turnId) {
       store.update(owner.feature, () => {}, {
@@ -1635,9 +1647,24 @@ export async function main(testClient?: AppServerClient): Promise<void> {
     standby.armRetry(pair);
   }
 
+  let reminderError: string | undefined;
   const idleTimer = setInterval(() => {
     const now = Date.now();
+    let settings: ReminderSettings | undefined;
+    if (store.all().some(awaitingApproval)) {
+      try {
+        settings = readReminderSettings();
+        reminderError = undefined;
+      } catch (error) {
+        if (String(error) !== reminderError) log(`Invalid approval reminder settings: ${String(error)}`);
+        reminderError = String(error);
+      }
+    }
     for (const pair of store.all()) {
+      if (settings && awaitingApproval(pair)) {
+        try { checkApproval(store, pair.feature, settings, now, notifyUser); }
+        catch (error) { log(`Could not record approval reminder for ${pair.feature}: ${String(error)}`); }
+      }
       const event = idleTransition(pair, now);
       if (!event && !interimStallTransition(pair, now)) continue;
       try {

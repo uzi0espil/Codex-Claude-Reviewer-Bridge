@@ -70,6 +70,9 @@ try {
   assert.deepEqual(invoke(["doctor", "api", "--json"]), ["doctor", "--feature", "api", "--json"]);
   assert.deepEqual(invoke(["pairs"]), ["pairs"]);
   assert.deepEqual(invoke(["notifications"]), ["notifications"]);
+  for (const args of [[], ["15"], ["off"], ["default"]]) {
+    assert.deepEqual(invoke(["reminders", ...args]), ["reminders", ...args]);
+  }
   assert.deepEqual(invoke(["notifications", "critical"]), ["notifications", "critical"]);
   assert.deepEqual(invoke(["dashboard"]), ["dashboard"]);
   assert.deepEqual(invoke(["doctor"]), ["doctor"]);

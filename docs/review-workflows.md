@@ -60,12 +60,17 @@ Upgrades default to `attention` unless disabled or configured. Automatic passes,
 unattended successes and silent interim deferrals stay quiet in every profile.
 Filtering never releases a held review.
 
-Toast text includes only the workstream name and a generic action. Delivery is
-best-effort via Windows notifications, macOS `osascript`, or Linux
-`notify-send`; WSL uses Windows PowerShell interop. Missing notification tools,
-desktop-session restrictions, and OS-level notification settings are logged but
-never affect review delivery. Clicking a notification does not focus either
-terminal.
+Alerts show the workstream, action and optional wait time. Windows (including
+WSL via PowerShell), macOS `osascript` and Linux `notify-send` are best effort.
+Failures are logged without affecting delivery. Clicks do not focus terminals.
+
+### Approval reminders
+
+`just reminders` shows this instance's interval and profile. Append a whole
+number (1-1440 minutes), `off` to stop repeats or `default` to restore 10 minutes.
+Each held review gets up to three reminders under its original alert category.
+Dashboard details show the wait, count and next alert. Unmuting starts a full
+interval. Manual and once counts survive restarts.
 
 ### Once
 

@@ -15,7 +15,20 @@ export function readInstanceDefaultMode(filename = localConfigPath): DefaultBrid
 }
 
 export function readNotificationProfile(filename = localConfigPath): NotificationProfile {
-  const { desktopNotifications = true, notificationProfile = "attention" } = JSON.parse(fs.readFileSync(filename, "utf8"));
+  return profileFor(JSON.parse(fs.readFileSync(filename, "utf8")));
+}
+
+export function readReminderSettings(filename = localConfigPath) {
+  const config = JSON.parse(fs.readFileSync(filename, "utf8"));
+  const minutes = config.reminderMinutes === undefined ? 10 : config.reminderMinutes;
+  if (!Number.isSafeInteger(minutes) || minutes < 0 || minutes > 1440) {
+    throw new Error("bridge.local.json reminderMinutes must be an integer from 0 to 1440.");
+  }
+  return { minutes: minutes as number, profile: profileFor(config) };
+}
+
+function profileFor({ desktopNotifications = true, notificationProfile = "attention" }:
+  { desktopNotifications?: unknown; notificationProfile?: unknown }): NotificationProfile {
   if (typeof desktopNotifications !== "boolean") throw new Error("bridge.local.json desktopNotifications must be true or false.");
   if (!desktopNotifications) return "off";
   if (notificationProfile === "all" || notificationProfile === "attention" || notificationProfile === "critical") {
