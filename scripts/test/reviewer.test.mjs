@@ -777,6 +777,14 @@ test("setup bootstraps an isolated reviewer and preserves immutable project bind
     const original = fs.readFileSync(configPath, "utf8");
     assert.match(notifications(), /attention/);
     assert.equal(fs.readFileSync(configPath, "utf8"), original);
+    const reminder = (...args) => spawnSync(process.execPath, [cli, "reminders", ...args],
+      { cwd: instance, env: environment, encoding: "utf8" });
+    assert.match(reminder().stdout, /every 10 minutes/);
+    for (const invalid of ["0", "1441", "1.5", "on"]) assert.notEqual(reminder(invalid).status, 0);
+    assert.equal(fs.readFileSync(configPath, "utf8"), original);
+    assert.match(reminder("1440").stdout, /every 1440 minutes/);
+    assert.match(reminder("off").stdout, /reminders: off/);
+    assert.match(reminder("default").stdout, /every 10 minutes/);
     assert.match(notifications("critical"), /Manual approvals/);
     assert.match(notifications("off"), /off.*critical/);
     assert.match(notifications("on"), /enabled.*critical/);
@@ -885,6 +893,7 @@ test("update fast-forwards an instance and reruns the updated setup", () => {
       defaultMode: "auto", templateVersion: "0.2.1", playwrightEnabled: false,
       desktopNotifications: false,
       notificationProfile: "critical",
+      reminderMinutes: 21,
       defaultTerminal: "herdr",
       configuredAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString()
     }, null, 2)}\n`);
@@ -909,6 +918,7 @@ test("update fast-forwards an instance and reruns the updated setup", () => {
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).desktopNotifications, false);
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).defaultTerminal, "herdr");
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).notificationProfile, "critical");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).reminderMinutes, 21);
     assert.deepEqual(
       JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).additionalWorkspaceRoots,
       [path.join(temporary, "related project")]

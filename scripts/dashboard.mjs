@@ -19,6 +19,9 @@ function rounds(pair) {
 }
 
 function details(pair, now) {
+  const wait = pair.approvalWait;
+  const next = wait?.count >= 3 ? "limit reached" : wait?.nextAt === null ? "muted" :
+    wait?.nextAt ? "in " + Math.max(0, Math.ceil((Date.parse(wait.nextAt) - now) / 60000)) + "m" : "scheduling";
   return [
     "Feature     " + pair.feature,
     "Reviewer    " + (pair.reviewerConnected ? "connected" : "disconnected"),
@@ -26,6 +29,7 @@ function details(pair, now) {
     "Status      " + pair.status,
     "Checkpoint  " + (pair.pending?.id ?? "none"),
     "Age         " + age(pair.pending?.createdAt, now),
+    ...(wait ? ["Waiting     " + age(wait.since, now), "Reminders   " + wait.count + "/3", "Next alert  " + next] : []),
     "Rounds      " + rounds(pair),
     "Feedback    " + (pair.feedbackQueued ? "queued" : "none"),
     ...(pair.standby ? ["Standby     " + pair.standby.reason, "Retry       " + (pair.standby.nextRetryAt ?? "manual resume")] : []),
@@ -40,6 +44,7 @@ async function readPairs(request, signal) {
     feature: p.feature, mode: p.mode, status: p.status, reviewerConnected: p.reviewerConnected,
     activity: p.activity ?? "active", autoRound: p.autoRound, autoRoundLimit: p.autoRoundLimit,
     pending: p.pending && { id: p.pending.id, createdAt: p.pending.createdAt },
+    approvalWait: p.status === "waiting-user" && p.pending?.approvalWait,
     standby: p.standby && { reason: p.standby.reason, nextRetryAt: p.standby.nextRetryAt },
     feedbackQueued: Boolean(p.queuedClaudeContext || p.explicitClaudeMessage),
     leases: (p.leases ?? []).map(({ name, mode, draining, expiresAt }) => ({ name, mode, draining, expiresAt }))

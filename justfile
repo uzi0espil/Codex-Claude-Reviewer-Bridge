@@ -45,7 +45,8 @@ function runNpm(script) {
     case "default-mode":
       return runReviewer(["default-mode", args[0]]);
     case "notifications":
-      return runReviewer(["notifications", ...args]);
+    case "reminders":
+      return runReviewer([recipe, ...args]);
     case "terminal":
       return runReviewer(["terminal", ...args]);
     case "pair":
@@ -123,6 +124,11 @@ default-mode mode:
 # Show or set desktop notifications (attention, all, critical, off, on).
 [script("node")]
 notifications *args:
+    {{ runner }}
+
+# Show or set approval reminders (minutes, off, default).
+[script("node")]
+reminders *args:
     {{ runner }}
 
 # Show or set this instance's default terminal (auto, herdr, or print).

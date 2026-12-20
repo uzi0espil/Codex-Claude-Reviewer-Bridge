@@ -7,6 +7,7 @@ import { dashboard } from "../dashboard.mjs";
 const alpha = {
   feature: "alpha", status: "waiting-user", reviewerConnected: true, mode: "auto",
   autoRound: 2, autoRoundLimit: 5, pending: { id: "cp1", createdAt: new Date(Date.now() - 150000).toISOString(),
+    approvalWait: { since: new Date(Date.now() - 90000).toISOString(), count: 1, nextAt: null },
     claudeMessage: "private handoff" },
   explicitClaudeMessage: { preview: "private message" },
   leases: [{ name: "shared-build", mode: "exclusive", draining: "expired" }]
@@ -76,6 +77,9 @@ test("selection survives reorder and reconnect, with clean quit and safe details
   ui.input.write("\r");
   await ui.see(/shared-build +exclusive +cleanup required/);
   assert.match(ui.frame(), /Feedback +queued/);
+  assert.match(ui.frame(), /Waiting +1m/);
+  assert.match(ui.frame(), /Reminders +1\/3/);
+  assert.match(ui.frame(), /Next alert +muted/);
   ui.output.columns = 40;
   ui.output.emit("resize");
   assert.ok(ui.frame().split("\r\n").every(row => row.length < 40));

@@ -64,6 +64,7 @@ const allowed = {
   folders: [], permissions: [],
   "default-mode": [],
   notifications: [],
+  reminders: [],
   terminal: [],
   "start-pair": ["feature", "profile", "project-root", "terminal", "worktree", "with-worktree", "wt", "auto-delivery", ...browserFlags],
   "start-coder": ["feature", "project-root", "worktree", "auto-delivery"],
@@ -931,6 +932,7 @@ function projectSettings(projectRoot, projectName, skipPlaywright, existingConfi
     defaultMode: validatedDefaultMode(existingConfig?.defaultMode),
     desktopNotifications: validatedDesktopNotifications(existingConfig?.desktopNotifications),
     notificationProfile: validatedNotificationProfile(existingConfig?.notificationProfile),
+    reminderMinutes: validatedReminderMinutes(existingConfig?.reminderMinutes),
     defaultTerminal: validatedTerminal(existingConfig?.defaultTerminal),
     templateVersion: packageJson.version,
     playwrightEnabled: !skipPlaywright,
@@ -1023,6 +1025,33 @@ function setDefaultMode(positionals) {
   writeJson(localConfigPath, config);
   const detail = mode === "auto" ? " with unlimited unattended rounds" : "";
   console.log(`Default review mode for new workstreams is now '${mode}'${detail}. Existing workstreams are unchanged.`);
+}
+
+function validatedReminderMinutes(value = 10) {
+  if (!Number.isSafeInteger(value) || value < 0 || value > 1440) {
+    throw new Error("reminderMinutes must be an integer from 0 to 1440.");
+  }
+  return value;
+}
+
+function reminders(args) {
+  const [choice] = args;
+  if (args.length > 1 || (choice !== undefined && !["off", "default"].includes(choice) &&
+      (!/^[1-9]\d*$/.test(choice) || Number(choice) > 1440))) {
+    throw new Error("Usage: reviewer reminders [1-1440|off|default]");
+  }
+  const config = loadConfig();
+  const profile = validatedDesktopNotifications(config.desktopNotifications)
+    ? validatedNotificationProfile(config.notificationProfile) : "off";
+  const minutes = choice === undefined ? validatedReminderMinutes(config.reminderMinutes)
+    : choice === "off" ? 0 : choice === "default" ? 10 : Number(choice);
+  if (choice !== undefined) {
+    config.reminderMinutes = minutes;
+    config.updatedAt = new Date().toISOString();
+    writeJson(localConfigPath, config);
+  }
+  const interval = minutes ? `every ${minutes} minute${minutes === 1 ? "" : "s"}` : "off";
+  console.log(`Approval reminders: ${interval} (maximum 3 per checkpoint). Notification profile: ${profile}.`);
 }
 
 const notificationProfiles = ["attention", "all", "critical"];
@@ -1602,6 +1631,8 @@ const help = {
   "default-mode": ["Set the default for new workstreams", "<off|manual|auto>", "manual"],
   notifications: ["Show or set this reviewer's desktop notifications", "[attention|all|critical|off|on]", "attention",
     "Attention (default) skips recovery and pulled-review success. Critical skips routine approvals. On restores the last profile."],
+  reminders: ["Show or set the approval reminder interval", "[1-1440|off|default]", "15",
+    "Minutes between reminders (default 10). Up to three per checkpoint, subject to your notification profile."],
   terminal: ["Show or save the terminal default", "[auto|herdr|print]", "print", "Herdr requires hc on PATH. The alias herder is accepted."],
   "start-pair": ["Open paired Claude and Codex terminals", "--feature <name> [-- Claude arguments]", "--feature api --wt",
     "--wt aliases --with-worktree and uses the feature name unless --worktree overrides it. --auto-delivery is opt-in. Clear browser options separately from setting a host or SPKI pin."],
@@ -1658,6 +1689,7 @@ export async function main(argv = process.argv.slice(2)) {
   const { options, positionals, passthrough } = parsed;
   if (command === "default-mode") return setDefaultMode(positionals);
   if (command === "notifications") return setNotifications(positionals);
+  if (command === "reminders") return reminders(positionals);
   if (command === "terminal") return setTerminal(positionals);
   if (command === "folders") return folders(positionals);
   if (command === "lock") return lock(options, positionals, passthrough);

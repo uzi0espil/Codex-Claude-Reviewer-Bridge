@@ -11,6 +11,7 @@ export type PairStatus =
   | "failed";
 
 export interface PendingReview {
+  approvalWait?: import("./approval-reminders.js").ApprovalWait;
   leaseEvidence?: { active: WorkLease[]; history: PairEvent[]; historyMayBeIncomplete: boolean };
   contextSequence?: number;
   id: string;

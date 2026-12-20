@@ -34,6 +34,7 @@ export function shouldNotify(profile: NotificationProfile, kind: AttentionEventK
 export interface AttentionEvent {
   kind: AttentionEventKind;
   displayName: string;
+  waitingMinutes?: number;
 }
 
 export interface DesktopNotification {
@@ -64,6 +65,11 @@ function workstreamLabel(value: string): string {
 
 export function notificationForAttention(event: AttentionEvent): DesktopNotification {
   const workstream = workstreamLabel(event.displayName);
+  if (event.waitingMinutes !== undefined) {
+    const elapsed = event.waitingMinutes === 1 ? "1 minute" : `${event.waitingMinutes} minutes`;
+    return { title: "Review still awaiting approval",
+      body: `${workstream} has waited ${elapsed}. Open Codex to publish or cancel.` };
+  }
   const messages: Record<AttentionEventKind, DesktopNotification> = {
     "auto-standby": { title: "Automatic review on standby", body: `${workstream}: context capture continues. Open Codex for status.` },
     "auto-recovered": { title: "Automatic review resumed", body: `${workstream}: context caught up; automatic review is armed.` },
