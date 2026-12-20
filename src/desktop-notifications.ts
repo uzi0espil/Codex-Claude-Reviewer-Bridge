@@ -3,21 +3,33 @@ import { ChildProcess, SpawnOptions, spawn as nodeSpawn } from "node:child_proce
 const applicationName = "Claude-Codex Review Bridge";
 const notificationTimeoutMs = 5_000;
 
-export type AttentionEventKind =
-  | "auto-standby"
-  | "auto-recovered"
-  | "review-ready-manual"
-  | "review-ready-once"
-  | "auto-needs-user"
-  | "auto-round-limit"
-  | "auto-control-error"
-  | "auto-continuation-awaiting-user"
-  | "auto-revision-queued"
-  | "question-advice-ready"
-  | "question-advice-unavailable"
-  | "pull-review-ready"
-  | "pull-review-failed"
-  | "review-failed";
+export type NotificationProfile = "all" | "attention" | "critical" | "off";
+
+// Each event names the most restrictive profile that still delivers it.
+const eventProfiles = {
+  "auto-standby": "critical",
+  "auto-recovered": "all",
+  "review-ready-manual": "attention",
+  "review-ready-once": "attention",
+  "auto-needs-user": "attention",
+  "auto-round-limit": "critical",
+  "auto-control-error": "critical",
+  "auto-continuation-awaiting-user": "critical",
+  "auto-revision-queued": "attention",
+  "question-advice-ready": "attention",
+  "question-advice-unavailable": "attention",
+  "pull-review-ready": "all",
+  "pull-review-failed": "critical",
+  "review-failed": "critical"
+} satisfies Record<string, Exclude<NotificationProfile, "off">>;
+
+export type AttentionEventKind = keyof typeof eventProfiles;
+
+export function shouldNotify(profile: NotificationProfile, kind: AttentionEventKind): boolean {
+  if (profile === "off") return false;
+  if (profile === "all") return true;
+  return eventProfiles[kind] === "critical" || eventProfiles[kind] === profile;
+}
 
 export interface AttentionEvent {
   kind: AttentionEventKind;

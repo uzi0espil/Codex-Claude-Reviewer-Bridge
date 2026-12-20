@@ -748,6 +748,7 @@ test("setup bootstraps an isolated reviewer and preserves immutable project bind
     assert.deepEqual(local.additionalWorkspaceRoots, []);
     assert.equal(local.defaultMode, "manual");
     assert.equal(local.desktopNotifications, true);
+    assert.equal(local.notificationProfile, "attention");
     assert.equal(local.defaultTerminal, "auto");
     const setTerminal = spawnSync(process.execPath, [cli, "terminal", "herder"], {
       cwd: instance, env: environment, encoding: "utf8"
@@ -767,6 +768,20 @@ test("setup bootstraps an isolated reviewer and preserves immutable project bind
     assert.match(setDefault.stdout, /new workstreams.*auto.*unlimited.*existing workstreams are unchanged/i);
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).defaultMode, "auto");
 
+    const configPath = path.join(instance, "bridge.local.json");
+    const notifications = (...args) => {
+      const result = spawnSync(process.execPath, [cli, "notifications", ...args], { cwd: instance, env: environment, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    };
+    const original = fs.readFileSync(configPath, "utf8");
+    assert.match(notifications(), /attention/);
+    assert.equal(fs.readFileSync(configPath, "utf8"), original);
+    assert.match(notifications("critical"), /Manual approvals/);
+    assert.match(notifications("off"), /off.*critical/);
+    assert.match(notifications("on"), /enabled.*critical/);
+    assert.match(notifications("all"), /enabled.*all/);
+    assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).notificationProfile, "all");
     const disableNotifications = spawnSync(process.execPath, [cli, "notifications", "off"], {
       cwd: instance, env: environment, encoding: "utf8"
     });
@@ -774,11 +789,13 @@ test("setup bootstraps an isolated reviewer and preserves immutable project bind
     assert.match(disableNotifications.stdout, /desktop notifications.*disabled/i);
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).desktopNotifications, false);
 
+    const disabled = fs.readFileSync(configPath, "utf8");
     const invalidNotifications = spawnSync(process.execPath, [cli, "notifications", "sometimes"], {
       cwd: instance, env: environment, encoding: "utf8"
     });
     assert.notEqual(invalidNotifications.status, 0);
-    assert.match(invalidNotifications.stderr, /notifications <on\|off>/i);
+    assert.match(invalidNotifications.stderr, /notifications .*attention.*off.*on/i);
+    assert.equal(fs.readFileSync(configPath, "utf8"), disabled);
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).desktopNotifications, false);
 
     const invalidDefault = spawnSync(process.execPath, [cli, "default-mode", "once"], {
@@ -867,6 +884,7 @@ test("update fast-forwards an instance and reruns the updated setup", () => {
       additionalWorkspaceRoots: [path.join(temporary, "related project")],
       defaultMode: "auto", templateVersion: "0.2.1", playwrightEnabled: false,
       desktopNotifications: false,
+      notificationProfile: "critical",
       defaultTerminal: "herdr",
       configuredAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString()
     }, null, 2)}\n`);
@@ -890,6 +908,7 @@ test("update fast-forwards an instance and reruns the updated setup", () => {
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).defaultMode, "auto");
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).desktopNotifications, false);
     assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).defaultTerminal, "herdr");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).notificationProfile, "critical");
     assert.deepEqual(
       JSON.parse(fs.readFileSync(path.join(instance, "bridge.local.json"), "utf8")).additionalWorkspaceRoots,
       [path.join(temporary, "related project")]

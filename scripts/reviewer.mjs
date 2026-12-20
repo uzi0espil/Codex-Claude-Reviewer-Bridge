@@ -930,6 +930,7 @@ function projectSettings(projectRoot, projectName, skipPlaywright, existingConfi
     additionalWorkspaceRoots: validatedAdditionalWorkspaceRoots(existingConfig?.additionalWorkspaceRoots),
     defaultMode: validatedDefaultMode(existingConfig?.defaultMode),
     desktopNotifications: validatedDesktopNotifications(existingConfig?.desktopNotifications),
+    notificationProfile: validatedNotificationProfile(existingConfig?.notificationProfile),
     defaultTerminal: validatedTerminal(existingConfig?.defaultTerminal),
     templateVersion: packageJson.version,
     playwrightEnabled: !skipPlaywright,
@@ -1024,16 +1025,29 @@ function setDefaultMode(positionals) {
   console.log(`Default review mode for new workstreams is now '${mode}'${detail}. Existing workstreams are unchanged.`);
 }
 
+const notificationProfiles = ["attention", "all", "critical"];
+
+function validatedNotificationProfile(value = "attention") {
+  if (!notificationProfiles.includes(value)) throw new Error("Invalid notification profile. Choose attention, all or critical.");
+  return value;
+}
+
 function setNotifications(positionals) {
-  if (positionals.length !== 1 || !["on", "off"].includes(positionals[0])) {
-    throw new Error("Usage: reviewer notifications <on|off>");
+  const [choice] = positionals;
+  if (positionals.length > 1 || (choice !== undefined && !["on", "off", ...notificationProfiles].includes(choice))) {
+    throw new Error("Usage: reviewer notifications [attention|all|critical|off|on]");
   }
-  const enabled = positionals[0] === "on";
   const config = loadConfig();
-  config.desktopNotifications = enabled;
-  config.updatedAt = new Date().toISOString();
-  writeJson(localConfigPath, config);
-  console.log(`Desktop notifications are now ${enabled ? "enabled" : "disabled"}.`);
+  const profile = validatedNotificationProfile(notificationProfiles.includes(choice) ? choice : config.notificationProfile);
+  const enabled = choice === undefined ? validatedDesktopNotifications(config.desktopNotifications) : choice !== "off";
+  if (choice !== undefined) {
+    config.desktopNotifications = enabled;
+    config.notificationProfile = profile;
+    config.updatedAt = new Date().toISOString();
+    writeJson(localConfigPath, config);
+  }
+  console.log(enabled ? `Desktop notifications enabled (${profile}).` : `Desktop notifications disabled (off). Turn on to restore ${profile}.`);
+  if (enabled && profile === "critical") console.log("Manual approvals and Claude questions will be silent.");
 }
 
 export function validatedTerminal(value = "auto") {
@@ -1586,7 +1600,8 @@ const help = {
   folders: ["Manage registered folders", "<list|add|remove> [path ...]", "list"],
   permissions: ["Show reviewer permissions", "", ""],
   "default-mode": ["Set the default for new workstreams", "<off|manual|auto>", "manual"],
-  notifications: ["Toggle desktop notifications", "<on|off>", "on"],
+  notifications: ["Show or set this reviewer's desktop notifications", "[attention|all|critical|off|on]", "attention",
+    "Attention (default) skips recovery and pulled-review success. Critical skips routine approvals. On restores the last profile."],
   terminal: ["Show or save the terminal default", "[auto|herdr|print]", "print", "Herdr requires hc on PATH. The alias herder is accepted."],
   "start-pair": ["Open paired Claude and Codex terminals", "--feature <name> [-- Claude arguments]", "--feature api --wt",
     "--wt aliases --with-worktree and uses the feature name unless --worktree overrides it. --auto-delivery is opt-in. Clear browser options separately from setting a host or SPKI pin."],

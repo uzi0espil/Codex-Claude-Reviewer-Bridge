@@ -231,15 +231,11 @@ unattended rounds. The setting is stored as `defaultMode` in
 previously unseen feature name is first paired; existing workstreams keep their
 current mode.
 
-Desktop notifications are enabled by default for completed reviews and other
-events that need your attention. Disable or re-enable them with
-`reviewer notifications off|on` through either platform wrapper, or with
-`just notifications off|on`. Notifications show the workstream name and a
-generic next action, never review findings, prompts, or Claude's question text.
-They use Windows notifications, macOS `osascript`, or `notify-send` on Linux;
-WSL uses Windows notifications when PowerShell interop is available. Delivery is
-best-effort and never blocks the bridge. Notification clicks do not focus a
-terminal because there is no portable native activation path.
+Run `just notifications` to see your profile. The new default, `attention`,
+skips automatic recovery and successful pulled reviews. Use
+`just notifications all` for the previous behavior. Existing opt-outs persist.
+See [notification profiles](docs/review-workflows.md#notification-profiles)
+for `critical`, `off` and `on`.
 
 Manage related repositories and worktrees through the reviewer CLI:
 

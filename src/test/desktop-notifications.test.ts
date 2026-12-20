@@ -5,8 +5,33 @@ import {
   isWindowsSubsystemForLinux,
   notificationCommand,
   notificationForAttention,
+  shouldNotify,
+  type AttentionEventKind,
   sendDesktopNotification
 } from "../desktop-notifications.js";
+
+test("every notification has explicit expectations under all four profiles", () => {
+  const expected = {
+    "auto-standby": ["all", "attention", "critical"],
+    "auto-recovered": ["all"],
+    "review-ready-manual": ["all", "attention"],
+    "review-ready-once": ["all", "attention"],
+    "auto-needs-user": ["all", "attention"],
+    "auto-round-limit": ["all", "attention", "critical"],
+    "auto-control-error": ["all", "attention", "critical"],
+    "auto-continuation-awaiting-user": ["all", "attention", "critical"],
+    "auto-revision-queued": ["all", "attention"],
+    "question-advice-ready": ["all", "attention"],
+    "question-advice-unavailable": ["all", "attention"],
+    "pull-review-ready": ["all"],
+    "pull-review-failed": ["all", "attention", "critical"],
+    "review-failed": ["all", "attention", "critical"]
+  } satisfies Record<AttentionEventKind, string[]>;
+  for (const kind of Object.keys(expected) as AttentionEventKind[]) {
+    const profiles = ["all", "attention", "critical", "off"] as const;
+    assert.deepEqual(profiles.filter(profile => shouldNotify(profile, kind)), expected[kind], kind);
+  }
+});
 
 test("attention messages identify the workstream without exposing review content", () => {
   const message = notificationForAttention({

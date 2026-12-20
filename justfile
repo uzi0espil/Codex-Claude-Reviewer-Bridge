@@ -45,7 +45,7 @@ function runNpm(script) {
     case "default-mode":
       return runReviewer(["default-mode", args[0]]);
     case "notifications":
-      return runReviewer(["notifications", args[0]]);
+      return runReviewer(["notifications", ...args]);
     case "terminal":
       return runReviewer(["terminal", ...args]);
     case "pair":
@@ -120,9 +120,9 @@ permissions:
 default-mode mode:
     {{ runner }}
 
-# Enable or disable desktop notifications for user-attention events.
+# Show or set desktop notifications (attention, all, critical, off, on).
 [script("node")]
-notifications state:
+notifications *args:
     {{ runner }}
 
 # Show or set this instance's default terminal (auto, herdr, or print).
