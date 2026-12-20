@@ -32,7 +32,7 @@ import {
   resolveAutoReview
 } from "../auto-review.js";
 import { captureClaudeMessage, createPulledReview, pullQueueError, pullReviewError } from "../pulled-message.js";
-import { readDesktopNotificationsEnabled, readInstanceDefaultMode } from "../instance-config.js";
+import { readNotificationProfile, readInstanceDefaultMode } from "../instance-config.js";
 import { checkpointDeferralError, formatBackgroundTasks, normalizeBackgroundTasks } from "../interim-review.js";
 
 function pair(overrides: Partial<FeaturePair> = {}): FeaturePair {
@@ -728,18 +728,26 @@ test("instance default mode is backward compatible and rejects invalid configura
   }
 });
 
-test("desktop notifications default on and accept an explicit boolean setting", () => {
+test("notification profiles reload live and respect legacy opt-outs", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-bridge-notifications-"));
   const filename = path.join(directory, "bridge.local.json");
   try {
     fs.writeFileSync(filename, '{}\n', "utf8");
-    assert.equal(readDesktopNotificationsEnabled(filename), true);
+    assert.equal(readNotificationProfile(filename), "attention");
     fs.writeFileSync(filename, '{"desktopNotifications":false}\n', "utf8");
-    assert.equal(readDesktopNotificationsEnabled(filename), false);
+    assert.equal(readNotificationProfile(filename), "off");
     fs.writeFileSync(filename, '{"desktopNotifications":true}\n', "utf8");
-    assert.equal(readDesktopNotificationsEnabled(filename), true);
+    assert.equal(readNotificationProfile(filename), "attention");
+    for (const notificationProfile of ["all", "attention", "critical"]) {
+      fs.writeFileSync(filename, JSON.stringify({ notificationProfile }));
+      assert.equal(readNotificationProfile(filename), notificationProfile);
+      fs.writeFileSync(filename, JSON.stringify({ notificationProfile, desktopNotifications: false }));
+      assert.equal(readNotificationProfile(filename), "off");
+    }
+    fs.writeFileSync(filename, '{"notificationProfile":"invalid"}');
+    assert.throws(() => readNotificationProfile(filename), /notificationProfile/);
     fs.writeFileSync(filename, '{"desktopNotifications":"off"}\n', "utf8");
-    assert.throws(() => readDesktopNotificationsEnabled(filename), /must be true or false/i);
+    assert.throws(() => readNotificationProfile(filename), /must be true or false/i);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

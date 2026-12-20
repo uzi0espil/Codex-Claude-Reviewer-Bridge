@@ -44,17 +44,22 @@ until you make a decision:
 Both decisions leave manual mode armed. A held Stop can remain open while you
 read or discuss the review; the hook response streams without polling.
 
-When a manual or once review becomes ready for that decision, the bridge sends
-a desktop notification. Automatic passes and successful unattended revision or
-continuation rounds remain quiet; automatic mode notifies when it pauses for a
-decision, cannot deliver a continuation, or queues feedback that requires your
-next Claude prompt. Completed Claude-question advice and explicitly pulled
-reviews also notify. Silent interim deferrals do not.
+### Notification profiles
 
-Notifications are enabled by default. Use `reviewer notifications off|on`
-through the PowerShell or Bash wrapper, `just notifications off|on`, or set the
-boolean `desktopNotifications` field in `bridge.local.json`. The broker reads
-the setting for each notification, so changing it does not require a restart.
+Run `just notifications` to see this instance's profile. Changes apply immediately.
+
+| Command | Desktop alerts |
+|---|---|
+| `just notifications critical` | Standby, round limits, control errors, undelivered continuations and failed reviews (including pulls). Manual approvals and Claude questions stay silent. |
+| `just notifications attention` | Default. Adds manual and once approvals, automatic decisions needing you, queued revisions and Claude question advice or its absence. |
+| `just notifications all` | Also announces automatic recovery and successful pulled reviews. |
+| `just notifications off` | Silence all alerts. |
+| `just notifications on` | Restore the last enabled profile. |
+
+Upgrades default to `attention` unless disabled or configured. Automatic passes,
+unattended successes and silent interim deferrals stay quiet in every profile.
+Filtering never releases a held review.
+
 Toast text includes only the workstream name and a generic action. Delivery is
 best-effort via Windows notifications, macOS `osascript`, or Linux
 `notify-send`; WSL uses Windows PowerShell interop. Missing notification tools,

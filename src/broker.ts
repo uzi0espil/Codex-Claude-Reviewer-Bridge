@@ -32,11 +32,11 @@ import { planAutoDelivery } from "./auto-delivery.js";
 import { CodexThreadBusyError, isCodexThreadBusyError } from "./codex-turn-policy.js";
 import { captureClaudeMessage, createPulledReview, pullQueueError, pullReviewError } from "./pulled-message.js";
 import { SessionReportLedger } from "./session-report.js";
-import { readDesktopNotificationsEnabled, readInstanceDefaultMode } from "./instance-config.js";
+import { readNotificationProfile, readInstanceDefaultMode } from "./instance-config.js";
 import {
   checkpointDeferralError, interimSkipNotice, interimStallTransition, normalizeBackgroundTasks, recordInterimSkip
 } from "./interim-review.js";
-import { AttentionEventKind, sendDesktopNotification } from "./desktop-notifications.js";
+import { AttentionEventKind, sendDesktopNotification, shouldNotify } from "./desktop-notifications.js";
 import { samePath, validateManagedWorktree } from "./worktree.js";
 import { ContextJournal } from "./context-journal.js";
 import { StandbyController, reviewsSuspended } from "./standby.js";
@@ -92,15 +92,13 @@ function log(message: string): void {
 }
 
 function notifyUser(kind: AttentionEventKind, displayName: string): void {
-  let enabled: boolean;
   try {
-    enabled = readDesktopNotificationsEnabled();
+    if (!shouldNotify(readNotificationProfile(), kind)) return;
   } catch (error) {
     log(`Desktop notification configuration is invalid: ${String(error)}`);
     return;
   }
   sendDesktopNotification({ kind, displayName }, {
-    enabled,
     onError: (message) => log(`Desktop notification '${kind}' failed: ${message}`)
   });
 }
