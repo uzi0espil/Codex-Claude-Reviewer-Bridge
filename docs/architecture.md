@@ -196,7 +196,9 @@ Structured `usageLimitExceeded` errors from broker-owned operations enter standb
 without consuming a round. `account/rateLimits/read` supplies future Unix-second
 `resetsAt` values from exhausted default-Codex quota windows when available.
 Retry deadlines/attempts survive restart; timers check transition generations.
-Unknown reset times require manual resume. Manual standby and mode changes cancel
+The first automatic retry requires a known reset time. If a scheduled attempt
+hits the limit again without a usable reset, bounded backoff continues until
+five scheduled attempts have failed. Manual standby and mode changes cancel
 retries. Startup converts lost auto checkpoints and interrupted catch-up into
 standby for explicit recovery. Reports remain ephemeral; the journal is durable.
 

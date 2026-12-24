@@ -164,7 +164,9 @@ settings preserved. Future reset times from exhausted windows in the default
 Codex bucket schedule recovery; when both windows are exhausted, the later reset
 is used. Failed scheduled attempts have an exponential backoff floor (one minute
 through fifteen minutes, plus jitter) and stop after five consecutive attempts.
-Unknown, stale, or unrelated-bucket reset times require manual resume. Temporary
+An unknown, stale, or unrelated-bucket reset requires manual resume on initial
+exhaustion. After a scheduled retry hits the limit again, the bridge uses
+backoff alone if no usable reset is available. Temporary
 throttling, login errors, empty responses, and unknown failures keep the existing
 generic fail-open behavior rather than being classified as usage exhaustion.
 

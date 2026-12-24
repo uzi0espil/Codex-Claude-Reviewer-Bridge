@@ -144,8 +144,50 @@ test("usage error classification and retry deadlines follow verified structured 
   assert.equal(usageResetAt({ rateLimits: { ...snapshot.rateLimits, limitId: "other" } }, 0), undefined);
   assert.equal(retryDeadline(200_000, 0, 0, () => 0), 201_000);
   assert.equal(retryDeadline(undefined, 0), undefined);
+  assert.equal(retryDeadline(undefined, 1, 0, () => 0), 120_000);
+  assert.equal(retryDeadline(undefined, 2, 0, () => 0), 240_000);
+  assert.equal(retryDeadline(undefined, 3, 0, () => 0), 480_000);
+  assert.equal(retryDeadline(undefined, 4, 0, () => 0), 900_000);
+  assert.equal(retryDeadline(undefined, 5), undefined);
+  assert.equal(retryDeadline(undefined, 1, 1000, () => 0.5), 127_000);
+  assert.equal(retryDeadline(200_000, 1, 0, () => 0), 201_000);
+  assert.equal(retryDeadline(200_000, 2, 0, () => 0), 240_000);
   assert.equal(retryDeadline(200_000, 5), undefined);
 });
+
+for (const snapshot of ["reset window", "expired reset", "snapshot failure"]) {
+  test(`failed scheduled review retries with backoff after ${snapshot}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+    const error = { codexErrorInfo: "usageLimitExceeded" };
+    const limits = { rateLimits: { primary: { usedPercent: 100, resetsAt: 200 } } };
+    let reads = 0;
+    const f = fixture(t, { rateLimits: async () => {
+      if (++reads === 1 || snapshot === "expired reset") return limits;
+      if (snapshot === "snapshot failure") throw new Error("Unavailable");
+      return { rateLimits: { primary: { usedPercent: 0 } } };
+    } });
+    f.capture("handoff", "Review me");
+    await f.controller.exhausted("feature", error);
+    assert.equal(f.pair.standby!.nextRetryAt, new Date(201_000).toISOString());
+    t.mock.timers.tick(101_000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(f.reviews, ["Review me"]);
+    assert.equal(f.pair.standby!.attempts, 1);
+
+    await f.controller.exhausted("feature", error);
+    assert.equal(f.pair.activity, "standby");
+    assert.equal(f.pair.autoRound, 2);
+    const next = f.pair.standby!.nextRetryAt;
+    assert.ok(next);
+    const delay = Date.parse(next) - Date.now();
+    assert.ok(delay >= 120_000 && delay <= 132_000);
+    assert.equal(f.pair.events?.filter((e) => e.type === "standby-retry-scheduled").length, 2);
+    assert.equal(new StateStore(path.join(f.root, "state.json")).get("feature")!.standby!.nextRetryAt, next);
+    t.mock.timers.tick(delay);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(f.reviews, ["Review me", "Review me"]);
+  });
+}
 
 test("a reviewed held split handoff is reassessed in full after standby", async (t) => {
   const f = fixture(t);

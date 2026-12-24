@@ -21,6 +21,7 @@ export function usageResetAt(response: any, now = Date.now()): number | undefine
 }
 
 export function retryDeadline(reset: number | undefined, attempts: number, now = Date.now(), random = Math.random): number | undefined {
-  if (attempts >= 5 || reset === undefined) return undefined;
-  return Math.max(reset + 1000, now + Math.min(900_000, 60_000 * 2 ** attempts) * (1 + random() * 0.1));
+  if (attempts >= 5 || (attempts === 0 && reset === undefined)) return undefined;
+  const backoff = now + Math.min(900_000, 60_000 * 2 ** attempts) * (1 + random() * 0.1);
+  return reset === undefined ? backoff : Math.max(reset + 1000, backoff);
 }
