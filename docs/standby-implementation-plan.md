@@ -108,8 +108,8 @@ classification without sensitive payloads. A failed attempt consumes no round.
 - If still exhausted, use newer reset metadata or bounded exponential backoff
   with jitter. Suggested fallback: 1, 2, 4, 8, then 15 minutes, with a maximum
   of five consecutive attempts before requiring manual resume. Never spin.
-- Without a reliable reset time, remain in standby with `Reset time unknown`
-  and require manual resume in the first release.
+- Without a reliable reset time on initial exhaustion, remain in standby
+  and require manual resume.
 - Manual resume attempts recovery immediately; a repeated confirmed exhaustion
   returns to usage-limit standby without losing data.
 - Notify once on entry and once on successful recovery; retries should not spam.
@@ -314,8 +314,9 @@ experimental app-server JSON schema and the official
 [app-server documentation](https://developers.openai.com/codex/app-server).
 The schema distinguishes `usageLimitExceeded` from `rateLimitExceeded` and
 exposes `account/rateLimits/read` with Unix-second `resetsAt` values.
-Automatic recovery is deliberately restricted to future exhausted-window reset
-times in the default Codex bucket; unknown reset times require manual resume.
+The first automatic retry requires a future reset time from an exhausted window
+in the default Codex bucket. Subsequent attempts use bounded backoff even when
+the latest snapshot has no usable reset time.
 The targeted answer capture uses `PostToolUse`'s tool input/response and tool-use
 ID, as documented in the [Claude hooks reference](https://code.claude.com/docs/en/hooks).
 

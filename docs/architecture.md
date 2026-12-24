@@ -192,11 +192,11 @@ delivery is at least once. Replacement threads receive retained history from
 the beginning. New events during catch-up remain pending; reviews omitting
 newly captured context are superseded before feedback is sent.
 
-Structured `usageLimitExceeded` errors from broker-owned operations enter standby
-without consuming a round. `account/rateLimits/read` supplies future Unix-second
-`resetsAt` values from exhausted default-Codex quota windows when available.
-Retry deadlines/attempts survive restart; timers check transition generations.
-Unknown reset times require manual resume. Manual standby and mode changes cancel
+Broker-owned `usageLimitExceeded` errors enter standby without consuming a round.
+Only the first retry requires a future `resetsAt` (Unix seconds) from an exhausted
+default Codex window in `account/rateLimits/read`. Later retries can use backoff
+alone. Deadlines and attempts survive restart. Timers check transition generations.
+Manual standby and mode changes cancel
 retries. Startup converts lost auto checkpoints and interrupted catch-up into
 standby for explicit recovery. Reports remain ephemeral; the journal is durable.
 
