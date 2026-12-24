@@ -159,16 +159,13 @@ Claude prompt: unheld revisions attach to your next prompt and unheld
 continuations require the usual publish/cancel decision. Empty or prompt-only
 backlogs re-arm auto without inventing a checkpoint.
 
-Confirmed Codex usage exhaustion enters standby with the failed handoff and auto
-settings preserved. Future reset times from exhausted windows in the default
-Codex bucket schedule recovery; when both windows are exhausted, the later reset
-is used. Failed scheduled attempts have an exponential backoff floor (one minute
-through fifteen minutes, plus jitter) and stop after five consecutive attempts.
-An unknown, stale, or unrelated-bucket reset requires manual resume on initial
-exhaustion. After a scheduled retry hits the limit again, the bridge uses
-backoff alone if no usable reset is available. Temporary
-throttling, login errors, empty responses, and unknown failures keep the existing
-generic fail-open behavior rather than being classified as usage exhaustion.
+Usage exhaustion preserves the failed handoff and auto settings in standby.
+The first retry requires a future reset from an exhausted default Codex window.
+If both windows are exhausted, the later reset applies. Without a usable reset,
+resume manually on initial exhaustion. Subsequent retries can use backoff alone.
+Retries use an exponential floor (1–15 minutes plus jitter) and stop after five
+failed attempts. Temporary throttling, login errors, empty responses, and
+unknown failures still fail open.
 
 The journal covers successfully received hooks while the broker is available,
 not Claude's full transcript. Prompt and Stop payloads lack reliable retry IDs,
